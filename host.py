@@ -508,11 +508,6 @@ class RequestHandler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def log_request(self, code="-", size="-"):
-        global PS5_IP, _PS5_IP_AUTO
-        if not _PS5_IP_AUTO and not PS5_IP and hasattr(self, "client_address"):
-            PS5_IP = self.client_address[0]
-            _PS5_IP_AUTO = True
-            print("[LOG] PS5 IP auto-detected from first connection: %s" % PS5_IP, flush=True)
         if not self.path.startswith("/beacon/"):
             print("[LOG] %s %s %s" % (self.command, self.path, code), flush=True)
 
@@ -849,9 +844,7 @@ def main():
     args = parser.parse_args()
     ACTIVE_PROBE = args.probe_script
     PS5_IP = args.ps5
-    if PS5_IP:
-        _PS5_IP_AUTO = False
-    else:
+    if not PS5_IP:
         print("[LOG] No --ps5 given; PS5 IP will be auto-detected from the first connection", flush=True)
     AUTO_HEN_CLI = args.auto_hen
     AUTO_KSTUFF_CLI = args.kstuff

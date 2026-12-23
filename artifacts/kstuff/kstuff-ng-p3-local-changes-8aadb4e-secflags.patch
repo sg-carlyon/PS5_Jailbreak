@@ -1,0 +1,27 @@
+diff --git a/src/fpkg/fpkg_manager.c b/src/fpkg/fpkg_manager.c
+index c6def24..315f057 100644
+--- a/src/fpkg/fpkg_manager.c
++++ b/src/fpkg/fpkg_manager.c
+@@ -18,6 +18,8 @@
+ #include <unistd.h>
+ 
+ #include <ps5/kernel.h>
++int32_t kernel_get_secflags(uint32_t* secflags);
++int32_t kernel_set_secflags(uint32_t secflags);
+ 
+ #include "utils.h"
+ #include "krw_lock.h"
+diff --git a/src/fpkg/secflags_compat.c b/src/fpkg/secflags_compat.c
+new file mode 100644
+index 0000000..1056080
+--- /dev/null
++++ b/src/fpkg/secflags_compat.c
+@@ -0,0 +1,8 @@
++#include <stdint.h>
++#include <ps5/kernel.h>
++int32_t kernel_get_secflags(uint32_t* secflags) {
++    return kernel_copyout(KERNEL_ADDRESS_SECURITY_FLAGS, secflags, sizeof(*secflags));
++}
++int32_t kernel_set_secflags(uint32_t secflags) {
++    return kernel_copyin(&secflags, KERNEL_ADDRESS_SECURITY_FLAGS, sizeof(secflags));
++}

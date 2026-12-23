@@ -15,12 +15,12 @@ eboots without the P3 hooks.
 
 ## Provenance and credits
 
-The P3 artifact was built locally from the
-[`mja00/kstuff-ng`](https://github.com/mja00/kstuff-ng) branch
-`feat/14.00-no-tf` at commit
-`8823d2308273b7bfbac85cbf9fc6e7c2935ded5a` (which includes the earlier
-`bcf43ccd1191b6a1841dfafe354d769df3363785` and `1b4e0d927f` commits), with
-these build flags:
+The P3 artifact was built locally from
+[`ng643/kstuff-ng`](https://github.com/ng643/kstuff-ng) branch
+`pr/no-tf-mprotect` at commit
+`8aadb4e482df618f8949e314275dda166a1bf063` (which includes the earlier
+`feat/14.00-no-tf` branch through `8823d230`, plus the upstream
+`SYS_mprotect` widening hook), with these build flags:
 
 ```sh
 KSTUFF_KELF_NO_TF=1 \
@@ -32,20 +32,22 @@ KSTUFF_KLOGK=1
 ```
 
 Local changes are recorded in
-[`kstuff-ng-p3-local-changes-8823-mprotect.patch`](kstuff-ng-p3-local-changes-8823-mprotect.patch):
+[`kstuff-ng-p3-local-changes-8aadb4e-secflags.patch`](kstuff-ng-p3-local-changes-8aadb4e-secflags.patch):
 
-- The AArch64 helper link uses `-fuse-ld=lld --image-base=0`.
 - A `secflags_compat.c` shim plus prototypes supply `kernel_get_secflags` /
   `kernel_set_secflags` for this SDK build.
-- `SYS_mprotect` is added to the no-TF syscall hooks, and
-  `handle_no_tf_mprotect_syscall()` widens the current process's `vm_map`
-  entry `max_protection` (OR-ing the requested protection) before letting the
-  real `mprotect` syscall run. This replaces the unavailable TF hardware-DR
-  `mprotect_fix_start` breakpoint for libretro cores.
 
-The source is otherwise from the upstream branch above (GPL-3.0). The older
-`kstuff-ng-p3-local-changes.patch` is retained as history for the previous
-`705e6cfe…` build.
+The mprotect widening hook is now upstream in `8aadb4e` — it reads syscall
+args from the kernel trap frame (`td_frame + iret_rdi/rsi/rdx`), walks up to
+100K vm_map entries, and lives in `uelf/main.c` with a clean `#if
+KSTUFF_KELF_NO_TF` dispatch. This replaces the previous local
+`handle_no_tf_mprotect_syscall()` in `syscall_fixes.c` (which read args via
+`regs[RSI]` pointer indirection and capped the walk at 256 entries). The
+Makefile `-fuse-ld=lld --image-base=0` fix is also upstream in `FPKG_A53_LD`.
+
+Historical patches from the previous builds are retained:
+`kstuff-ng-p3-local-changes-8823-mprotect.patch` (previous `8823d230` base)
+and `kstuff-ng-p3-local-changes.patch` (`705e6cfe…` base).
 
 Credit belongs to:
 

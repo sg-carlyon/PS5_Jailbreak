@@ -324,6 +324,10 @@ def send_kstuff_to_9021(path):
 def auto_hen_worker(force=False):
     global _AUTO_HEN_STARTED
     try:
+        if not PS5_IP:
+            print("[LOG] AUTO-HEN: no PS5 IP known yet (pass --ps5 or wait for a connection)", flush=True)
+            set_hen_status("failed", "No PS5 IP known; pass --ps5 or open User's Guide first.")
+            return
         set_hen_status("waiting", "Waiting for socksrv on TCP 9021...")
         if not wait_port(PS5_IP, 9021, 25):
             print("[LOG] AUTO-HEN: TCP 9021 did not open", flush=True)
@@ -501,6 +505,11 @@ class RequestHandler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def log_request(self, code="-", size="-"):
+        global PS5_IP, _PS5_IP_AUTO
+        if not _PS5_IP_AUTO and not PS5_IP and hasattr(self, "client_address"):
+            PS5_IP = self.client_address[0]
+            _PS5_IP_AUTO = True
+            print("[LOG] PS5 IP auto-detected from first connection: %s" % PS5_IP, flush=True)
         if not self.path.startswith("/beacon/"):
             print("[LOG] %s %s %s" % (self.command, self.path, code), flush=True)
 
@@ -656,18 +665,19 @@ class RequestHandler(http.server.SimpleHTTPRequestHandler):
 
         _prefix = "/document/en/ps5/"
         tn = self.path[len(_prefix):] if self.path.startswith(_prefix) else self.path
-        print("!POST!: tn:\n" + tn)
         fn = tn
         if not tn.startswith("T_"):
             if fn != "a.bin":
-                print("!POST!: INFO: " + str(self.rfile.read(content_length)), "utf-8")
+                self.rfile.read(content_length)
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
             fn = time.strftime("%Y%m%d-%H%M%S") + ".bin"
 
         os.makedirs(DUMP_DIR, exist_ok=True)
         out_path = os.path.join(DUMP_DIR, os.path.basename(fn))
-        print("!POST!: " + self.path + " -->> " + out_path)
-        print("test: %d" % content_length)
+        print("[LOG] POST %s >> %s" % (self.path, out_path), flush=True)
         data = self.rfile.read(content_length)
         with open(out_path, "wb") as f:
             f.write(data)
@@ -818,7 +828,8 @@ def main():
     parser.add_argument("--dns-port", default=os.environ.get("PS5_DNS_PORT", "53"))
     parser.add_argument("--ip", default=os.environ.get("PS5_IP", ""))
     parser.add_argument("--no-dns", action="store_true")
-    parser.add_argument("--ps5", default=PS5_IP)
+    parser.add_argument("--ps5", default=PS5_IP,
+                        help="PS5 LAN IP for payload delivery (auto-detected from first connection if omitted)")
     parser.add_argument("--auto-hen", default=AUTO_HEN_DEFAULT,
                         help="bootstrapper.elf sent when the Inkjet Load HEN button is pressed")
     parser.add_argument("--kstuff", default=AUTO_KSTUFF_DEFAULT,
@@ -835,6 +846,10 @@ def main():
     args = parser.parse_args()
     ACTIVE_PROBE = args.probe_script
     PS5_IP = args.ps5
+    if PS5_IP:
+        _PS5_IP_AUTO = False
+    else:
+        print("[LOG] No --ps5 given; PS5 IP will be auto-detected from the first connection", flush=True)
     AUTO_HEN_CLI = args.auto_hen
     AUTO_KSTUFF_CLI = args.kstuff
     AUTO_HEN = not args.no_auto_hen

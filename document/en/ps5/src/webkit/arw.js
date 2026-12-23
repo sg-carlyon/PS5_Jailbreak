@@ -2178,13 +2178,6 @@ const SYNC_BEACON_TAGS = {
   P420: 1,
   P421: 1,
   P422: 1,
-  P416: 1,
-  P417: 1,
-  P418: 1,
-  P419: 1,
-  P420: 1,
-  P421: 1,
-  P422: 1,
 };
 
 function send_beacon_sync(tag, data) {

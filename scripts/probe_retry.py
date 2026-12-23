@@ -36,7 +36,7 @@ DEFAULT_BRIDGE_DIR = pathlib.Path(
 HOST_LOG = pathlib.Path(
     os.environ.get('PS5_HOST_LOG',
                    str(pathlib.Path(__file__).resolve().parent.parent / 'host.log')))
-PS5 = os.environ.get('PS5_IP', '192.168.1.185')
+PS5 = os.environ.get('PS5_IP', '')
 
 def now():
     return time.strftime('%H:%M:%S')

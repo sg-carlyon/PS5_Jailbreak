@@ -426,6 +426,9 @@ def start_auto_hen(force=False):
 def shellui_reset_worker(was_connected):
     global _SHELLUI_RESET_STARTED
     try:
+        if not PS5_IP:
+            set_shellui_reset_status("failed", "No PS5 IP known; pass --ps5 or open User's Guide first.")
+            return
         set_shellui_reset_status("running", "Resetting ShellUI and re-injecting the Toolbox...")
         if not wait_port(PS5_IP, 9021, 3):
             set_shellui_reset_status("failed", "Jailbreak socksrv (TCP 9021) is not running.")
@@ -882,6 +885,15 @@ def main():
         if dns_process is None:
             print("[LOG][ERR] dns failed on port %d" % dns_port, flush=True)
             return 1
+
+    def dns_watchdog(proc):
+        while proc.poll() is None:
+            time.sleep(5)
+        print("[LOG][ERR] DNS process died (exit %s); PS5 DNS will stop working" %
+              proc.returncode, flush=True)
+
+    if dns_process is not None:
+        threading.Thread(target=dns_watchdog, args=(dns_process,), daemon=True).start()
 
     os.makedirs(DUMP_DIR, exist_ok=True)
 

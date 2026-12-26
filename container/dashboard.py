@@ -1,0 +1,774 @@
+#!/usr/bin/env python3
+"""PS5 Kraken Dashboard — web UI + auto-deploy watcher.
+
+Serves a mobile-friendly dashboard on :8080 and watches for HEN
+to come online (port 5055). When detected, auto-sends payloads
+with 5-second gaps.
+"""
+
+import http.server
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+from datetime import datetime
+from functools import partial
+from pathlib import Path
+
+LISTEN_PORT = 8080
+PS5_IP = os.environ.get("PS5_IP", "192.168.0.173")
+ARTIFACTS = Path("/opt/ps5-kraken/artifacts")
+FLAG_FILE = Path("/tmp/ps5-autodeploy-done")
+LOG_FILE = Path("/tmp/ps5-dashboard.log")
+AUTODEPLOY_ENABLED_FILE = Path("/tmp/ps5-autodeploy-enabled")
+
+PAYLOAD_DELAY = 5  # seconds between payloads
+
+AUTODEPLOY_PAYLOADS = [
+    ("Payload Manager", "payload-manager/pldmgr_v0.6.6.elf"),
+    ("ShadowMountPlus", "shadowmountplus/shadowmountplus.elf"),
+    ("Prism5", "prism5/prism5-a7c0ed9.elf"),
+]
+
+DEPLOY_APPS_SCRIPT = Path("/opt/ps5-deploy/deploy-all.py")
+
+log_lines = []
+lock = threading.Lock()
+watcher_status = {"state": "idle", "detail": ""}
+deploy_apps_status = {"state": "idle", "detail": ""}
+
+
+def log(msg):
+    ts = datetime.now().strftime("%H:%M:%S")
+    line = f"[{ts}] {msg}"
+    with lock:
+        log_lines.append(line)
+        if len(log_lines) > 200:
+            log_lines.pop(0)
+    print(line, flush=True)
+
+
+def port_open(host, port, timeout=1.0):
+    try:
+        s = socket.create_connection((host, port), timeout=timeout)
+        s.close()
+        return True
+    except (OSError, ConnectionRefusedError):
+        return False
+
+
+def ps5_status():
+    elfldr = port_open(PS5_IP, 9021, 0.5)
+    hen = port_open(PS5_IP, 5055, 0.5)
+    health = port_open(PS5_IP, 9048, 0.5)
+    prism = port_open(PS5_IP, 8787, 0.5)
+
+    if hen:
+        state = "jailbroken"
+    elif elfldr:
+        state = "exploited"
+    else:
+        state = "offline"
+
+    return {
+        "state": state,
+        "ip": PS5_IP,
+        "ports": {
+            "9021_elfldr": elfldr,
+            "5055_hen": hen,
+            "9048_health": health,
+            "8787_prism5": prism,
+        },
+        "autodeploy_done": FLAG_FILE.exists(),
+    }
+
+
+def send_payload(elf_path):
+    path = ARTIFACTS / elf_path
+    if not path.exists():
+        return False, f"File not found: {path}"
+
+    if not port_open(PS5_IP, 9021, 2):
+        return False, "PS5 elfldr (port 9021) not reachable"
+
+    try:
+        data = path.read_bytes()
+        sock = socket.create_connection((PS5_IP, 9021), timeout=10)
+        sock.sendall(data)
+        sock.close()
+        log(f"Sent {path.name} ({len(data):,} bytes)")
+        return True, f"Sent {path.name}"
+    except Exception as e:
+        log(f"Failed to send {path.name}: {e}")
+        return False, str(e)
+
+
+def deploy_all():
+    log("=== Auto-deploy started ===")
+    for i, (name, elf) in enumerate(AUTODEPLOY_PAYLOADS):
+        ok, msg = send_payload(elf)
+        if not ok:
+            log(f"Deploy failed at {name}: {msg}")
+            return False
+        if i < len(AUTODEPLOY_PAYLOADS) - 1:
+            log(f"Waiting {PAYLOAD_DELAY}s before next payload...")
+            time.sleep(PAYLOAD_DELAY)
+
+    FLAG_FILE.touch()
+    log("=== All payloads deployed ===")
+    return True
+
+
+def deploy_apps_worker():
+    global deploy_apps_status
+    deploy_apps_status = {"state": "running", "detail": "Starting batch deploy..."}
+    log("=== Batch app deploy started ===")
+    try:
+        proc = subprocess.Popen(
+            ["python3", str(DEPLOY_APPS_SCRIPT)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, env={**os.environ, "PS5_IP": PS5_IP},
+        )
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                log(f"DEPLOY: {line}")
+                deploy_apps_status["detail"] = line[-120:]
+        proc.wait(timeout=600)
+        if proc.returncode == 0:
+            deploy_apps_status = {"state": "done", "detail": "All apps deployed"}
+            log("=== Batch app deploy complete ===")
+        else:
+            deploy_apps_status = {"state": "failed", "detail": f"Exit code {proc.returncode}"}
+            log(f"=== Batch app deploy failed (exit {proc.returncode}) ===")
+    except Exception as e:
+        deploy_apps_status = {"state": "failed", "detail": str(e)}
+        log(f"=== Batch app deploy error: {e} ===")
+
+
+def start_deploy_apps():
+    if deploy_apps_status.get("state") == "running":
+        return False
+    threading.Thread(target=deploy_apps_worker, daemon=True).start()
+    return True
+
+
+def autodeploy_enabled():
+    return AUTODEPLOY_ENABLED_FILE.exists()
+
+
+def set_autodeploy(enabled):
+    if enabled:
+        AUTODEPLOY_ENABLED_FILE.touch()
+    elif AUTODEPLOY_ENABLED_FILE.exists():
+        AUTODEPLOY_ENABLED_FILE.unlink()
+
+
+def watcher_loop():
+    global watcher_status
+    log("Auto-deploy watcher started")
+    set_autodeploy(True)
+
+    while True:
+        if not autodeploy_enabled():
+            watcher_status = {"state": "disabled", "detail": "Auto-deploy is off"}
+            time.sleep(5)
+            continue
+
+        if FLAG_FILE.exists():
+            watcher_status = {
+                "state": "done",
+                "detail": "Payloads deployed this session",
+            }
+            # Wait for PS5 to go offline (reboot/shutdown), then reset
+            while port_open(PS5_IP, 5055, 1):
+                time.sleep(10)
+            if FLAG_FILE.exists():
+                FLAG_FILE.unlink()
+            log("PS5 went offline — ready for next jailbreak")
+
+        watcher_status = {"state": "watching", "detail": "Waiting for HEN (port 5055)..."}
+
+        # Poll for HEN
+        while not port_open(PS5_IP, 5055, 1):
+            if not autodeploy_enabled():
+                break
+            time.sleep(5)
+
+        if not autodeploy_enabled():
+            continue
+
+        # HEN is up — stabilize
+        log("HEN detected on port 5055 — waiting 10s to stabilize...")
+        watcher_status = {"state": "stabilizing", "detail": "HEN detected, stabilizing..."}
+        time.sleep(10)
+
+        if not port_open(PS5_IP, 5055, 1):
+            log("HEN went away during stabilization")
+            continue
+
+        # Deploy
+        watcher_status = {"state": "deploying", "detail": "Sending payloads..."}
+        deploy_all()
+
+
+def get_terminal(lines=80):
+    """Read recent ps5-host journal entries."""
+    try:
+        out = subprocess.check_output(
+            ["journalctl", "-u", "ps5-host", "--no-pager", "-n", str(lines),
+             "--output", "short-iso"],
+            stderr=subprocess.STDOUT, timeout=5,
+        ).decode(errors="replace")
+        return out.strip().split("\n")
+    except Exception as e:
+        return [f"(journal read failed: {e})"]
+
+
+def list_payloads():
+    payloads = []
+    for elf in sorted(ARTIFACTS.rglob("*.elf")):
+        rel = elf.relative_to(ARTIFACTS)
+        size = elf.stat().st_size
+        payloads.append({
+            "path": str(rel),
+            "name": elf.stem,
+            "size": size,
+            "size_human": f"{size / 1024 / 1024:.1f} MB" if size > 1024 * 1024 else f"{size / 1024:.0f} KB",
+        })
+    return payloads
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="PS5 Kraken">
+<title>PS5 Kraken</title>
+<style>
+:root {
+  --bg: #07090c; --card: rgba(138,155,181,0.06); --card-solid: #0d1016;
+  --rim: rgba(255,255,255,0.09); --border: rgba(138,155,181,0.12);
+  --text: #ededed; --dim: #8a9bb5; --accent: #1fa8e0;
+  --green: #40b268; --red: #e15343; --yellow: #ffcd3c; --blue: #32a0ee;
+  --glow: rgba(31,168,224,0.15); --pill: #f4f6f9;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  font-family: -apple-system, system-ui, 'Segoe UI', sans-serif;
+  background: var(--bg); color: var(--text);
+  padding: 16px 16px 38vh; max-width: 720px; margin: 0 auto;
+  -webkit-user-select: none; user-select: none;
+  min-height: 100vh;
+}
+header {
+  text-align: center; padding: 8px 0 20px;
+}
+header h1 {
+  font-size: 22px; font-weight: 700; letter-spacing: -0.3px;
+}
+header h1 span { color: var(--accent); }
+header .sub { font-size: 11px; color: var(--dim); margin-top: 2px; letter-spacing: 0.5px; }
+
+.glass {
+  background: var(--card);
+  border: 1px solid var(--rim);
+  border-radius: 14px; padding: 16px; margin-bottom: 14px;
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  position: relative;
+}
+.glass::before {
+  content: ''; position: absolute; inset: 0; border-radius: 14px;
+  background: linear-gradient(135deg, rgba(255,255,255,0.03) 0%, transparent 50%);
+  pointer-events: none;
+}
+.glass h2 {
+  font-size: 11px; color: var(--dim); text-transform: uppercase;
+  letter-spacing: 1.2px; font-weight: 600; margin-bottom: 12px;
+}
+
+.row { display: flex; justify-content: space-between; align-items: center; }
+.row + .row { margin-top: 6px; }
+
+.port-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
+.port-name { font-size: 13px; color: var(--dim); min-width: 100px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.dot.on { background: var(--green); box-shadow: 0 0 8px rgba(64,178,104,0.5); }
+.dot.off { background: #2a3643; }
+
+.badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 12px; border-radius: 20px;
+  font-size: 11px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.badge-jailbroken { background: rgba(64,178,104,0.12); color: var(--green); }
+.badge-exploited { background: rgba(255,205,60,0.12); color: var(--yellow); }
+.badge-offline { background: rgba(225,83,67,0.1); color: var(--red); }
+.badge-watching { background: rgba(31,168,224,0.12); color: var(--accent); }
+.badge-deploying { background: rgba(50,160,238,0.15); color: var(--blue); }
+.badge-done { background: rgba(64,178,104,0.12); color: var(--green); }
+.badge-disabled { background: rgba(138,155,181,0.08); color: #5a6a80; }
+.badge-stabilizing { background: rgba(255,205,60,0.12); color: var(--yellow); }
+.badge-idle { background: rgba(138,155,181,0.08); color: var(--dim); }
+
+.pill {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 7px 18px; border-radius: 24px; font-size: 13px;
+  font-weight: 600; cursor: pointer; border: none;
+  transition: all 0.2s ease; white-space: nowrap;
+}
+.pill:active { transform: scale(0.97); }
+.pill-accent {
+  background: var(--accent); color: #07090c;
+  box-shadow: 0 2px 12px rgba(31,168,224,0.3);
+}
+.pill-accent:active { background: #1890c5; }
+.pill-accent:disabled { opacity: 0.5; cursor: default; transform: none; }
+.pill-ghost {
+  background: transparent; color: var(--dim);
+  border: 1px solid var(--border); padding: 6px 16px;
+}
+.pill-ghost.active { border-color: var(--green); color: var(--green); }
+.pill-blue {
+  background: rgba(31,168,224,0.12); color: var(--accent);
+  border: 1px solid rgba(31,168,224,0.25);
+}
+.pill-blue:active { background: rgba(31,168,224,0.2); }
+.pill-blue:disabled { opacity: 0.5; cursor: default; transform: none; }
+
+.deploy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+@media (max-width: 400px) { .deploy-grid { grid-template-columns: 1fr; } }
+.deploy-card {
+  background: rgba(138,155,181,0.04); border: 1px solid var(--border);
+  border-radius: 10px; padding: 12px; cursor: pointer;
+  transition: border-color 0.2s, background 0.2s;
+}
+.deploy-card:active { border-color: var(--accent); background: rgba(31,168,224,0.06); }
+.deploy-card h3 { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+.deploy-card p { font-size: 11px; color: var(--dim); line-height: 1.4; }
+.deploy-card .ic { font-size: 18px; margin-bottom: 6px; display: block; }
+.deploy-card[disabled] { opacity: 0.5; cursor: default; }
+
+.payload-btn {
+  width: 100%; padding: 9px 12px; border: 1px solid var(--border);
+  border-radius: 8px; background: transparent; color: var(--text);
+  font-size: 13px; cursor: pointer; margin-top: 6px;
+  display: flex; justify-content: space-between; align-items: center;
+  transition: border-color 0.2s;
+}
+.payload-btn:active { border-color: var(--accent); background: rgba(31,168,224,0.06); }
+.payload-btn .sz { color: var(--dim); font-size: 11px; }
+
+#terminal-wrap {
+  position: fixed; bottom: 0; left: 0; right: 0; z-index: 100;
+  background: var(--card-solid); border-top: 1px solid var(--rim);
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 -4px 24px rgba(0,0,0,0.6);
+  transition: height 0.3s ease;
+}
+#terminal-wrap.minimized { height: 40px; overflow: hidden; }
+#terminal-wrap.minimized .term-box { display: none; }
+.term-bar {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 16px 6px; cursor: pointer;
+}
+.term-bar h2 {
+  font-size: 11px; color: var(--dim); text-transform: uppercase;
+  letter-spacing: 1.2px; font-weight: 600; margin: 0;
+}
+.term-bar .pills { display: flex; gap: 6px; }
+.term-box {
+  background: #04060a; padding: 8px 12px;
+  font-family: 'SF Mono', 'Menlo', 'Cascadia Code', 'Courier New', monospace;
+  font-size: 10px; line-height: 1.5;
+  color: #8a9bb5; height: 26vh; overflow-y: auto;
+  white-space: pre-wrap; word-break: break-all;
+}
+.term-box .t-log { color: #8a9bb5; }
+.term-box .t-ok { color: var(--green); }
+.term-box .t-err { color: var(--red); }
+.term-box .t-warn { color: var(--yellow); }
+.term-box .t-send { color: var(--blue); }
+.term-box .t-hen { color: #a29bfe; }
+
+.detail-text { font-size: 12px; color: var(--dim); margin-top: 6px; }
+
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+.watching-glow { animation: pulse 2s ease-in-out infinite; }
+
+.toast {
+  position: fixed; bottom: 60px; left: 50%; transform: translateX(-50%);
+  background: var(--card-solid); border: 1px solid var(--rim);
+  padding: 10px 20px; border-radius: 24px; font-size: 12px;
+  color: var(--text); opacity: 0; transition: opacity 0.3s;
+  z-index: 200; backdrop-filter: blur(12px);
+  box-shadow: 0 4px 16px rgba(0,0,0,0.4);
+}
+.toast.show { opacity: 1; }
+
+.collapse-toggle {
+  font-size: 11px; color: var(--dim); cursor: pointer;
+  background: none; border: none; padding: 4px 0; margin-top: 0;
+  letter-spacing: 0.3px;
+}
+.collapse-toggle:hover { color: var(--accent); }
+.collapse-body { display: none; margin-top: 8px; }
+.collapse-body.open { display: block; }
+
+@media (min-width: 600px) {
+  body { padding: 24px 24px 36vh; }
+  .glass { padding: 18px; }
+  .deploy-grid { grid-template-columns: 1fr 1fr; }
+}
+</style>
+</head>
+<body>
+
+<header>
+  <h1><span>PS5</span> Kraken</h1>
+  <div class="sub">JAILBREAK DASHBOARD</div>
+</header>
+
+<!-- PS5 Status -->
+<div class="glass" id="ps5-card">
+  <div class="row">
+    <h2>PS5 Status</h2>
+    <span id="ps5-state" class="badge badge-offline">offline</span>
+  </div>
+  <div style="font-size:12px;color:var(--dim);margin-bottom:8px" id="ps5-ip"></div>
+  <div id="ports"></div>
+</div>
+
+<!-- Deploy -->
+<div class="glass">
+  <div class="row">
+    <h2>Deploy</h2>
+    <div style="display:flex;align-items:center;gap:8px">
+      <span class="badge badge-idle" id="ad-badge">idle</span>
+      <button class="pill pill-ghost" id="ad-toggle" onclick="toggleAD()">AUTO</button>
+    </div>
+  </div>
+  <div id="ad-detail" class="detail-text"></div>
+
+  <div class="deploy-grid">
+    <div class="deploy-card" onclick="deployAll()" id="deploy-btn">
+      <span class="ic">&#9889;</span>
+      <h3>Send Payloads</h3>
+      <p>Push kstuff chain to elfldr</p>
+    </div>
+    <div class="deploy-card" onclick="deployApps()" id="apps-btn">
+      <span class="ic">&#128230;</span>
+      <h3>Install Apps</h3>
+      <p>Playden + PS5LM + HEN config</p>
+    </div>
+  </div>
+  <div id="apps-status" class="detail-text"></div>
+</div>
+
+<!-- Payloads -->
+<div class="glass">
+  <div class="row">
+    <h2>Payloads</h2>
+    <button class="collapse-toggle" id="pl-toggle" onclick="togglePayloads()">Show all</button>
+  </div>
+  <div class="collapse-body" id="payloads"></div>
+</div>
+
+<!-- Log -->
+<div class="glass">
+  <div class="row">
+    <h2>Log</h2>
+    <button class="collapse-toggle" id="log-toggle" onclick="toggleLog()">Show</button>
+  </div>
+  <div class="collapse-body" id="log-body">
+    <div id="log" style="
+      background: rgba(4,6,10,0.6); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px;
+      font-family: 'SF Mono', monospace; font-size: 11px;
+      color: var(--dim); max-height: 150px; overflow-y: auto;
+      white-space: pre-wrap; word-break: break-all;
+    "></div>
+  </div>
+</div>
+
+<!-- Terminal -->
+<div id="terminal-wrap">
+  <div class="term-bar" onclick="toggleMinimize()">
+    <h2>Terminal</h2>
+    <div class="pills" onclick="event.stopPropagation()">
+      <button class="pill pill-ghost active" id="term-toggle" onclick="toggleTerm()" style="font-size:11px;padding:4px 12px">LIVE</button>
+      <button class="pill pill-ghost" id="min-toggle" onclick="toggleMinimize()" style="font-size:11px;padding:4px 10px">&#9660;</button>
+    </div>
+  </div>
+  <div class="term-box" id="terminal"></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let refreshing = false;
+
+function toast(msg, ms) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), ms || 2500);
+}
+
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const [st, ad, lg] = await Promise.all([
+      fetch('/api/status').then(r => r.json()),
+      fetch('/api/autodeploy').then(r => r.json()),
+      fetch('/api/log').then(r => r.json()),
+    ]);
+
+    const badge = document.getElementById('ps5-state');
+    badge.textContent = st.state;
+    badge.className = 'badge badge-' + st.state;
+    document.getElementById('ps5-ip').textContent = st.ip;
+
+    const pd = document.getElementById('ports');
+    const names = {'9021_elfldr':'elfldr :9021','5055_hen':'HEN :5055','9048_health':'Health :9048','8787_prism5':'Prism5 :8787'};
+    pd.innerHTML = Object.entries(st.ports).map(([k,v]) =>
+      `<div class="port-row"><span class="port-name">${names[k]||k}</span><span class="dot ${v?'on':'off'}"></span></div>`
+    ).join('');
+
+    const adBtn = document.getElementById('ad-toggle');
+    adBtn.textContent = ad.enabled ? 'AUTO ON' : 'AUTO';
+    adBtn.className = 'pill pill-ghost' + (ad.enabled ? ' active' : '');
+
+    const adBadge = document.getElementById('ad-badge');
+    adBadge.textContent = ad.watcher.state;
+    adBadge.className = 'badge badge-' + ad.watcher.state;
+    if (ad.watcher.state === 'watching') adBadge.classList.add('watching-glow');
+    document.getElementById('ad-detail').textContent = ad.watcher.detail || '';
+
+    const logBox = document.getElementById('log');
+    logBox.textContent = lg.lines.join('\\n');
+    logBox.scrollTop = logBox.scrollHeight;
+  } catch(e) {}
+  refreshing = false;
+}
+
+async function loadPayloads() {
+  const data = await fetch('/api/payloads').then(r => r.json());
+  document.getElementById('payloads').innerHTML = data.map(p =>
+    `<button class="payload-btn" onclick="sendOne('${p.path}')">
+      <span>${p.name}</span><span class="sz">${p.size_human}</span>
+    </button>`
+  ).join('');
+}
+
+async function sendOne(path) {
+  toast('Sending...');
+  const r = await fetch('/api/send', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({path})
+  }).then(r => r.json());
+  toast(r.ok ? 'Sent!' : 'Failed: ' + r.error, 3000);
+  refresh();
+}
+
+async function deployApps() {
+  const btn = document.getElementById('apps-btn');
+  btn.querySelector('h3').textContent = 'Installing...';
+  btn.setAttribute('disabled','');
+  toast('Deploying Playden + PS5LM + HEN config...');
+  try {
+    const r = await fetch('/api/deploy-apps', {method:'POST'}).then(r => r.json());
+    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.querySelector('h3').textContent='Install Apps'; btn.removeAttribute('disabled'); return; }
+    const poll = setInterval(async () => {
+      try {
+        const s = await fetch('/api/deploy-apps/status').then(r => r.json());
+        document.getElementById('apps-status').textContent = s.detail || '';
+        if (s.state === 'done') { clearInterval(poll); toast('Apps deployed!', 4000); btn.querySelector('h3').textContent='Install Apps'; btn.removeAttribute('disabled'); }
+        else if (s.state === 'failed') { clearInterval(poll); toast('Failed: '+s.detail, 4000); btn.querySelector('h3').textContent='Install Apps'; btn.removeAttribute('disabled'); }
+      } catch(e) {}
+    }, 2000);
+  } catch(e) { toast('Error: '+e, 3000); btn.querySelector('h3').textContent='Install Apps'; btn.removeAttribute('disabled'); }
+}
+
+async function deployAll() {
+  const btn = document.getElementById('deploy-btn');
+  btn.querySelector('h3').textContent = 'Sending...';
+  toast('Deploying payloads...');
+  const r = await fetch('/api/deploy-all', {method:'POST'}).then(r => r.json());
+  btn.querySelector('h3').textContent = 'Send Payloads';
+  toast(r.ok ? 'All deployed!' : 'Deploy failed', 3000);
+  refresh();
+}
+
+async function toggleAD() {
+  await fetch('/api/autodeploy/toggle', {method:'POST'});
+  refresh();
+}
+
+let termLive = true;
+function colorLine(raw) {
+  let line = raw.replace(/^\\S+\\s+\\S+\\s+\\S+\\[\\d+\\]:\\s*/, '');
+  if (!line) line = raw;
+  let cls = 't-log';
+  if (/ERR|FAIL|error|panic|crash/i.test(line)) cls = 't-err';
+  else if (/WARN|timeout/i.test(line)) cls = 't-warn';
+  else if (/sent|success|running|ready|served/i.test(line)) cls = 't-ok';
+  else if (/sending|send|upload/i.test(line)) cls = 't-send';
+  else if (/HEN|kstuff|bootstrapper|AniketosHEN/i.test(line)) cls = 't-hen';
+  return `<span class="${cls}">${line.replace(/&/g,'&amp;').replace(/</g,'&lt;')}</span>`;
+}
+
+async function refreshTerm() {
+  if (!termLive) return;
+  try {
+    const data = await fetch('/api/terminal').then(r => r.json());
+    const box = document.getElementById('terminal');
+    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    box.innerHTML = data.lines.map(colorLine).join('\\n');
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  } catch(e) {}
+}
+
+function toggleTerm() {
+  termLive = !termLive;
+  const btn = document.getElementById('term-toggle');
+  btn.textContent = termLive ? 'LIVE' : 'PAUSED';
+  btn.className = 'pill pill-ghost' + (termLive ? ' active' : '');
+}
+
+let minimized = false;
+function toggleMinimize() {
+  minimized = !minimized;
+  const wrap = document.getElementById('terminal-wrap');
+  wrap.className = minimized ? 'minimized' : '';
+  document.getElementById('min-toggle').innerHTML = minimized ? '&#9650;' : '&#9660;';
+  document.body.style.paddingBottom = minimized ? '56px' : '38vh';
+}
+
+let plOpen = false;
+function togglePayloads() {
+  plOpen = !plOpen;
+  document.getElementById('payloads').className = 'collapse-body' + (plOpen ? ' open' : '');
+  document.getElementById('pl-toggle').textContent = plOpen ? 'Hide' : 'Show all';
+}
+let logOpen = false;
+function toggleLog() {
+  logOpen = !logOpen;
+  document.getElementById('log-body').className = 'collapse-body' + (logOpen ? ' open' : '');
+  document.getElementById('log-toggle').textContent = logOpen ? 'Hide' : 'Show';
+}
+
+loadPayloads();
+refresh();
+refreshTerm();
+setInterval(refresh, 3000);
+setInterval(refreshTerm, 2000);
+</script>
+</body>
+</html>"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def respond_json(self, data, code=200):
+        body = json.dumps(data).encode()
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", len(body))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def respond_html(self, html):
+        body = html.encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", len(body))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        if self.path == "/":
+            self.respond_html(DASHBOARD_HTML)
+        elif self.path == "/api/status":
+            self.respond_json(ps5_status())
+        elif self.path == "/api/payloads":
+            self.respond_json(list_payloads())
+        elif self.path == "/api/autodeploy":
+            self.respond_json({
+                "enabled": autodeploy_enabled(),
+                "watcher": watcher_status,
+            })
+        elif self.path == "/api/terminal" or self.path.startswith("/api/terminal?"):
+            self.respond_json({"lines": get_terminal(100)})
+        elif self.path == "/api/log":
+            with lock:
+                lines = list(log_lines)
+            self.respond_json({"lines": lines})
+        elif self.path == "/api/deploy-apps/status":
+            self.respond_json(deploy_apps_status)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path == "/api/deploy-apps":
+            has_script = DEPLOY_APPS_SCRIPT.exists()
+            if not has_script:
+                self.respond_json({"ok": False, "error": "deploy script not found"})
+            elif deploy_apps_status.get("state") == "running":
+                self.respond_json({"ok": False, "error": "already running"})
+            else:
+                start_deploy_apps()
+                self.respond_json({"ok": True})
+            return
+        elif self.path == "/api/send":
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length)) if length else {}
+            path = body.get("path", "")
+            ok, msg = send_payload(path)
+            self.respond_json({"ok": ok, "error": "" if ok else msg})
+        elif self.path == "/api/deploy-all":
+            ok = deploy_all()
+            self.respond_json({"ok": ok})
+        elif self.path == "/api/autodeploy/toggle":
+            set_autodeploy(not autodeploy_enabled())
+            log(f"Auto-deploy {'enabled' if autodeploy_enabled() else 'disabled'}")
+            self.respond_json({"enabled": autodeploy_enabled()})
+        else:
+            self.send_error(404)
+
+
+def main():
+    log(f"Dashboard starting on :{LISTEN_PORT}")
+    log(f"PS5 target: {PS5_IP}")
+
+    # Start watcher thread
+    t = threading.Thread(target=watcher_loop, daemon=True)
+    t.start()
+
+    server = http.server.HTTPServer(("0.0.0.0", LISTEN_PORT), Handler)
+    log(f"Dashboard ready at http://0.0.0.0:{LISTEN_PORT}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    server.server_close()
+
+
+if __name__ == "__main__":
+    main()

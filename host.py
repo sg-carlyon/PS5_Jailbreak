@@ -27,7 +27,7 @@ DNS_CONF = os.path.join(tempfile.gettempdir(), "galberik_dns.conf")
 DNS_SCRIPT = os.path.join(ROOT, "scripts", "fakedns.py")
 AUTO_HEN_DEFAULT = os.path.join(ROOT, "artifacts", "aniketoshen-1400", "bootstrapper.elf")
 AUTO_KSTUFF_DEFAULT = os.path.join(
-    ROOT, "artifacts", "kstuff", "kstuff-ng-14.00-notf-fpkgp2-p3.elf"
+    ROOT, "artifacts", "kstuff", "kstuff-ng-fastrace.elf"
 )
 PS5_IP = os.environ.get("PS5_IP", "")
 AUTO_KSTUFF_CLI = AUTO_KSTUFF_DEFAULT
@@ -809,9 +809,14 @@ def start_dns(ip, port):
     os.makedirs(CONFIG_DIR, exist_ok=True)
     with open(DNS_CONF, "w") as f:
         f.write("A manuals.playstation.net %s\n" % ip)
+        # Block PS5 firmware update servers to prevent accidental updates
+        f.write("A .*update.playstation.net none\n")
+        f.write("A fup.scea.com none\n")
+        f.write("A fup2.scea.com none\n")
 
     process = subprocess.Popen(
-        [sys.executable, "-u", DNS_SCRIPT, "-c", DNS_CONF, "-p", str(port)],
+        [sys.executable, "-u", DNS_SCRIPT, "-c", DNS_CONF, "-p", str(port),
+         "--no-ps-blocking", "--dns", os.environ.get("DNS_UPSTREAM", "192.168.0.54")],
     )
     time.sleep(1)
     if process.poll() is not None:

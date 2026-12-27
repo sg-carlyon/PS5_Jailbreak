@@ -348,7 +348,7 @@ def auto_hen_worker(force=False):
                 set_hen_status("kstuff", "Sending P3 kstuff (%d MB) to the PS5..." %
                                (os.path.getsize(AUTO_KSTUFF_CLI) // (1024 * 1024)))
                 send_kstuff_to_9021(AUTO_KSTUFF_CLI)
-                set_hen_status("sending", "P3 kstuff sent — waiting for User's Guide to close before sending AniketosHEN 2.1 bootstrapper...")
+                set_hen_status("sending", "P3 kstuff sent — waiting for User's Guide to close before sending AniketosHEN bootstrapper...")
             else:
                 print("[LOG] AUTO-HEN: kstuff missing (continuing): %s" % AUTO_KSTUFF_CLI, flush=True)
         # Do not inject into ShellUI until the User's Guide page has closed or
@@ -813,6 +813,9 @@ def start_dns(ip, port):
         f.write("A .*update.playstation.net none\n")
         f.write("A fup.scea.com none\n")
         f.write("A fup2.scea.com none\n")
+        # Block PS5 telemetry endpoints (not covered by AdGuard's telemetry.playstation.net rule)
+        f.write("A telemetry-console.api.playstation.com none\n")
+        f.write("A feature.api.playstation.com none\n")
 
     process = subprocess.Popen(
         [sys.executable, "-u", DNS_SCRIPT, "-c", DNS_CONF, "-p", str(port),

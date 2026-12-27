@@ -34,6 +34,15 @@ AUTODEPLOY_PAYLOADS = [
 
 DEPLOY_APPS_SCRIPT = Path("/opt/ps5-deploy/deploy-all.py")
 
+# After the elfldr payloads, also run the app-file deployer (Playden 0.14, Porpoise,
+# PS5SX2, SMP, ProsperoStore, RecompStore, AIO-Activator, HEN allowlist).
+# deploy-all.py starts FTP itself (sends ftpsrv to elfldr if 2121 isn't answering),
+# so the dashboard no longer waits for FTP. Set RUN_APPS_AFTER_AUTODEPLOY=0 for
+# payloads-only auto-deploy.
+RUN_APPS_AFTER_AUTODEPLOY = os.environ.get("RUN_APPS_AFTER_AUTODEPLOY", "1") != "0"
+APPS_DELAY = int(os.environ.get("APPS_DELAY_SECS", "5"))
+SEND_TRIES = 3
+
 log_lines = []
 lock = threading.Lock()
 watcher_status = {"state": "idle", "detail": ""}
@@ -90,19 +99,23 @@ def send_payload(elf_path):
     if not path.exists():
         return False, f"File not found: {path}"
 
-    if not port_open(PS5_IP, 9021, 2):
-        return False, "PS5 elfldr (port 9021) not reachable"
-
-    try:
-        data = path.read_bytes()
-        sock = socket.create_connection((PS5_IP, 9021), timeout=10)
-        sock.sendall(data)
-        sock.close()
-        log(f"Sent {path.name} ({len(data):,} bytes)")
-        return True, f"Sent {path.name}"
-    except Exception as e:
-        log(f"Failed to send {path.name}: {e}")
-        return False, str(e)
+    data = path.read_bytes()
+    last = "PS5 elfldr (port 9021) not reachable"
+    for attempt in range(1, SEND_TRIES + 1):
+        if port_open(PS5_IP, 9021, 2):
+            try:
+                sock = socket.create_connection((PS5_IP, 9021), timeout=10)
+                sock.sendall(data)
+                sock.close()
+                log(f"Sent {path.name} ({len(data):,} bytes)")
+                return True, f"Sent {path.name}"
+            except Exception as e:
+                last = str(e)
+        if attempt < SEND_TRIES:
+            log(f"Send of {path.name} failed ({last}), retrying in 3s ({attempt}/{SEND_TRIES})")
+            time.sleep(3)
+    log(f"Failed to send {path.name}: {last}")
+    return False, last
 
 
 def deploy_all():
@@ -209,9 +222,17 @@ def watcher_loop():
             log("HEN went away during stabilization")
             continue
 
-        # Deploy
+        # Deploy elfldr payloads (Payload Manager, ShadowMountPlus, Prism5)
         watcher_status = {"state": "deploying", "detail": "Sending payloads..."}
-        deploy_all()
+        if not deploy_all():
+            continue
+
+        if RUN_APPS_AFTER_AUTODEPLOY and DEPLOY_APPS_SCRIPT.exists():
+            time.sleep(APPS_DELAY)
+            watcher_status = {"state": "deploying", "detail": "Starting FTP and deploying apps..."}
+            deploy_apps_worker()
+        elif RUN_APPS_AFTER_AUTODEPLOY:
+            log(f"App deployer not installed at {DEPLOY_APPS_SCRIPT} — skipping app deploy")
 
 
 def get_terminal(lines=80):
@@ -464,7 +485,7 @@ header .sub { font-size: 11px; color: var(--dim); margin-top: 2px; letter-spacin
     <div class="deploy-card" onclick="deployApps()" id="apps-btn">
       <span class="ic">&#128230;</span>
       <h3>Install Apps</h3>
-      <p>Playden + PS5LM + HEN config</p>
+      <p>Playden 0.14 + SMP + stores + HEN</p>
     </div>
   </div>
   <div id="apps-status" class="detail-text"></div>
@@ -582,7 +603,7 @@ async function deployApps() {
   const btn = document.getElementById('apps-btn');
   btn.querySelector('h3').textContent = 'Installing...';
   btn.setAttribute('disabled','');
-  toast('Deploying Playden + PS5LM + HEN config...');
+  toast('Deploying Playden 0.14 + SMP + stores + HEN...');
   try {
     const r = await fetch('/api/deploy-apps', {method:'POST'}).then(r => r.json());
     if (!r.ok) { toast('Failed: '+r.error, 3000); btn.querySelector('h3').textContent='Install Apps'; btn.removeAttribute('disabled'); return; }

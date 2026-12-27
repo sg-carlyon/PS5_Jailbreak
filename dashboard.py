@@ -9,6 +9,7 @@ with 5-second gaps.
 import http.server
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -247,8 +248,15 @@ NAS_SHARE = os.environ.get("NAS_SHARE", "Games")
 NAS_USER = os.environ.get("NAS_USER", "Admin")
 NAS_PASS = os.environ.get("NAS_PASS", "")
 NAS_SMB_PROTO = "SMB3"
+NAS_PS5_MAP = {
+    "PS2": "ps2",
+    "PS3": "ps3",
+    "PS5": "ps5",
+    "Wii": "wii",
+}
 
 xfer_status = {"state": "idle", "detail": "", "progress": ""}
+sync_status = {"state": "idle", "detail": "", "results": []}
 
 
 def xfer_worker(url, target_dir, filename):
@@ -380,22 +388,23 @@ def nas_list_dir(subdir=""):
         if proc.returncode != 0:
             err = proc.stderr.strip().split("\n")[-1] if proc.stderr.strip() else "unknown"
             return {"error": err[:120], "items": []}
+        smb_re = re.compile(
+            r"^\s\s(.+?)\s+([ADHNSR]+)\s+(\d+)\s+\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}$"
+        )
         items = []
         for line in proc.stdout.strip().split("\n"):
-            line = line.strip()
-            if not line or "blocks of size" in line or "blocks available" in line:
+            if "blocks of size" in line or "blocks available" in line:
                 continue
-            parts = line.rsplit(None, 6)
-            if len(parts) >= 5:
-                name = parts[0]
-                if name in (".", ".."):
-                    continue
-                is_dir = "D" in parts[1] if len(parts) > 1 else False
-                try:
-                    size = int(parts[2])
-                except (ValueError, IndexError):
-                    size = 0
-                items.append({"name": name, "size": size, "is_dir": is_dir})
+            m = smb_re.match(line)
+            if not m:
+                continue
+            name = m.group(1)
+            if name in (".", ".."):
+                continue
+            attrs = m.group(2)
+            size = int(m.group(3))
+            is_dir = "D" in attrs
+            items.append({"name": name, "size": size, "is_dir": is_dir})
         return {"error": "", "items": items}
     except subprocess.TimeoutExpired:
         return {"error": "NAS connection timed out", "items": []}
@@ -447,6 +456,48 @@ def start_nas_transfer(nas_path, target_dir, filename):
         target=nas_to_ps5_worker, args=(nas_path, target_dir, filename),
         daemon=True,
     ).start()
+    return True
+
+
+def sync_check_worker():
+    global sync_status
+    sync_status = {"state": "running", "detail": "Scanning...", "results": []}
+    log("=== Sync check: NAS vs PS5 ===")
+    results = []
+    total_missing = 0
+    for nas_folder, game_key in NAS_PS5_MAP.items():
+        sync_status["detail"] = f"Checking {nas_folder}..."
+        nas_result = nas_list_dir(nas_folder)
+        if nas_result["error"]:
+            results.append({"platform": nas_folder, "game_key": game_key,
+                            "error": nas_result["error"], "missing": []})
+            continue
+        nas_files = {f["name"]: f for f in nas_result["items"] if not f["is_dir"]}
+        ps5_dir = GAME_DIRS[game_key]
+        ps5_list = ftp_list_dir(ps5_dir)
+        ps5_names = {f["name"].lower() for f in ps5_list}
+        missing = []
+        for name, info in sorted(nas_files.items()):
+            base = os.path.splitext(name)[0].lower()
+            if name.lower() not in ps5_names and base not in {os.path.splitext(n)[0] for n in ps5_names}:
+                missing.append({
+                    "name": name, "size": info["size"],
+                    "nas_path": f"{nas_folder}/{name}", "game_key": game_key,
+                })
+        total_missing += len(missing)
+        results.append({
+            "platform": nas_folder, "game_key": game_key, "error": "",
+            "missing": missing, "nas_count": len(nas_files), "ps5_count": len(ps5_list),
+        })
+    detail = f"{total_missing} new file{'s' if total_missing != 1 else ''} found" if total_missing else "PS5 is up to date"
+    sync_status = {"state": "done", "detail": detail, "results": results}
+    log(f"=== Sync check complete: {detail} ===")
+
+
+def start_sync_check():
+    if sync_status.get("state") == "running":
+        return False
+    threading.Thread(target=sync_check_worker, daemon=True).start()
     return True
 
 
@@ -822,10 +873,12 @@ header .sub { font-size: 11px; color: var(--dim); margin-top: 2px; letter-spacin
     <button class="pill pill-blue" onclick="gameListFiles()">Browse PS5</button>
     <button class="pill pill-ghost" onclick="gameListLocal()">Local files</button>
     <button class="pill pill-ghost" onclick="nasBrowse()" id="nas-btn">NAS</button>
+    <button class="pill pill-blue" onclick="syncCheck()" id="sync-btn">Sync Check</button>
   </div>
   <div id="gf-status" class="detail-text" style="margin-top:8px"></div>
   <div id="gf-progress" style="font-size:12px;color:var(--accent);margin-top:4px"></div>
   <div id="gf-files" style="margin-top:8px"></div>
+  <div id="sync-results" style="margin-top:8px"></div>
 </div>
 
 <!-- Payloads -->
@@ -1120,6 +1173,63 @@ async function nasTransfer(nasFile, name) {
   } catch(e) { toast('Error: '+e, 3000); btn.textContent='Upload to PS5'; btn.disabled=false; }
 }
 
+async function syncCheck() {
+  const btn = document.getElementById('sync-btn');
+  const box = document.getElementById('sync-results');
+  btn.textContent = 'Scanning...'; btn.disabled = true;
+  box.innerHTML = '<div style="font-size:12px;color:var(--dim)">Comparing NAS vs PS5...</div>';
+  document.getElementById('gf-files').innerHTML = '';
+  try {
+    const r = await fetch('/api/sync/check', {method:'POST'}).then(r=>r.json());
+    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.textContent='Sync Check'; btn.disabled=false; return; }
+    const poll = setInterval(async () => {
+      try {
+        const s = await fetch('/api/sync/status').then(r=>r.json());
+        if (s.state === 'running') {
+          box.innerHTML = '<div style="font-size:12px;color:var(--dim)">'+s.detail+'</div>';
+        } else if (s.state === 'done') {
+          clearInterval(poll);
+          btn.textContent = 'Sync Check'; btn.disabled = false;
+          renderSyncResults(s);
+        } else if (s.state === 'failed') {
+          clearInterval(poll);
+          btn.textContent = 'Sync Check'; btn.disabled = false;
+          box.innerHTML = '<div style="font-size:12px;color:var(--red)">'+s.detail+'</div>';
+        }
+      } catch(e) {}
+    }, 1500);
+  } catch(e) { toast('Error: '+e, 3000); btn.textContent='Sync Check'; btn.disabled=false; }
+}
+
+function renderSyncResults(s) {
+  const box = document.getElementById('sync-results');
+  if (!s.results || !s.results.length) { box.innerHTML = '<div style="font-size:12px;color:var(--dim)">No data</div>'; return; }
+  let totalMissing = 0;
+  s.results.forEach(r => { totalMissing += (r.missing||[]).length; });
+  let html = '<div style="font-size:13px;font-weight:600;color:'+(totalMissing?'var(--accent)':'var(--green)')+';margin-bottom:8px">'
+    + (totalMissing ? totalMissing+' file'+(totalMissing>1?'s':'')+' on NAS not on PS5' : 'PS5 is up to date') + '</div>';
+  s.results.forEach(r => {
+    if (r.error) {
+      html += '<div style="font-size:11px;color:var(--red);margin-bottom:4px">'+r.platform+': '+r.error+'</div>';
+      return;
+    }
+    const count = (r.missing||[]).length;
+    html += '<div style="font-size:11px;color:var(--dim);margin:8px 0 4px;text-transform:uppercase;letter-spacing:1px;font-weight:600">'
+      + r.platform + ' <span style="font-weight:400">(NAS: '+r.nas_count+' / PS5: '+r.ps5_count+')</span></div>';
+    if (!count) {
+      html += '<div style="font-size:12px;color:var(--green);padding:4px 0">All synced</div>';
+      return;
+    }
+    r.missing.forEach(f => {
+      const esc = f.name.replace(/</g,'&lt;').replace(/'/g,"\\\\'");
+      const path = f.nas_path.replace(/'/g,"\\\\'");
+      html += '<button class="payload-btn" onclick="nasTransfer(\\''+path+'\\',\\''+esc+'\\')"><span style="color:var(--accent)">'
+        + f.name.replace(/</g,'&lt;') + '</span><span class="sz">' + formatSize(f.size) + '</span></button>';
+    });
+  });
+  box.innerHTML = html;
+}
+
 async function uploadFW(which) {
   const names = {ps3fw: 'PS3 Firmware', ps2bios: 'PS2 BIOS'};
   const btn = document.getElementById(which + '-btn');
@@ -1307,6 +1417,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             subdir = qs.get("path", [""])[0]
             self.respond_json(nas_list_dir(subdir))
+        elif self.path == "/api/sync/status":
+            self.respond_json(sync_status)
         else:
             self.send_error(404)
 
@@ -1395,6 +1507,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.respond_json({"ok": True})
             else:
                 self.respond_json({"ok": False, "error": "transfer already running"})
+        elif self.path == "/api/sync/check":
+            if start_sync_check():
+                self.respond_json({"ok": True})
+            else:
+                self.respond_json({"ok": False, "error": "sync check already running"})
         else:
             self.send_error(404)
 

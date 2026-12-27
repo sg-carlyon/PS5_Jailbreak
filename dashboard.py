@@ -7,6 +7,7 @@ with 5-second gaps.
 """
 
 import http.server
+import io
 import json
 import os
 import socket
@@ -14,6 +15,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime
+from ftplib import FTP, error_perm
 from functools import partial
 from pathlib import Path
 
@@ -33,6 +35,12 @@ AUTODEPLOY_PAYLOADS = [
 ]
 
 DEPLOY_APPS_SCRIPT = Path("/opt/ps5-deploy/deploy-all.py")
+
+PS3_FW_LOCAL = ARTIFACTS / "ps5sx3" / "PS3UPDAT.PUP"
+PS3_FW_REMOTE = "/data/homebrew/PPSA99303/rpcs3/games/PS3UPDAT.PUP"
+PS2_BIOS_LOCAL = ARTIFACTS / "ps2bios" / "OpenPS2BIOS-0.8.bin"
+PS2_BIOS_REMOTE = "/data/PCSX2/bios/OpenPS2BIOS.bin"
+FTP_PORT = int(os.environ.get("FTP_PORT", "2121"))
 
 # After the elfldr payloads, also run the app-file deployer (Playden 0.14, Porpoise,
 # PS5SX2, SMP, ProsperoStore, RecompStore, AIO-Activator, HEN allowlist).
@@ -165,6 +173,65 @@ def start_deploy_apps():
     if deploy_apps_status.get("state") == "running":
         return False
     threading.Thread(target=deploy_apps_worker, daemon=True).start()
+    return True
+
+
+fw_upload_status = {"state": "idle", "detail": ""}
+
+
+def ftp_connect_dash():
+    ftp = FTP()
+    ftp.connect(PS5_IP, FTP_PORT, timeout=30)
+    try:
+        ftp.login("anonymous", "anonymous")
+    except error_perm:
+        ftp.login()
+    ftp.set_pasv(True)
+    return ftp
+
+
+def ftp_mkdirs_dash(ftp, path):
+    parts = [p for p in path.split("/") if p]
+    cur = ""
+    for p in parts:
+        cur += "/" + p
+        try:
+            ftp.mkd(cur)
+        except error_perm:
+            pass
+
+
+def upload_firmware_worker(local_path, remote_path, label):
+    global fw_upload_status
+    fw_upload_status = {"state": "running", "detail": f"Uploading {label}..."}
+    log(f"=== Uploading {label} via FTP ===")
+    try:
+        if not local_path.exists():
+            fw_upload_status = {"state": "failed", "detail": f"{label} file not found on server"}
+            log(f"  {label} not found at {local_path}")
+            return
+        size_mb = local_path.stat().st_size / 1024 / 1024
+        log(f"  {local_path.name} ({size_mb:.1f} MB) -> {remote_path}")
+        ftp = ftp_connect_dash()
+        remote_dir = "/".join(remote_path.split("/")[:-1])
+        ftp_mkdirs_dash(ftp, remote_dir)
+        with open(local_path, "rb") as f:
+            ftp.storbinary("STOR " + remote_path, f)
+        ftp.quit()
+        fw_upload_status = {"state": "done", "detail": f"{label} uploaded ({size_mb:.0f} MB)"}
+        log(f"=== {label} upload complete ===")
+    except Exception as e:
+        fw_upload_status = {"state": "failed", "detail": str(e)[:120]}
+        log(f"=== {label} upload failed: {e} ===")
+
+
+def start_fw_upload(local_path, remote_path, label):
+    if fw_upload_status.get("state") == "running":
+        return False
+    threading.Thread(
+        target=upload_firmware_worker, args=(local_path, remote_path, label),
+        daemon=True,
+    ).start()
     return True
 
 
@@ -491,6 +558,27 @@ header .sub { font-size: 11px; color: var(--dim); margin-top: 2px; letter-spacin
   <div id="apps-status" class="detail-text"></div>
 </div>
 
+<!-- Firmware -->
+<div class="glass">
+  <div class="row">
+    <h2>Firmware &amp; BIOS</h2>
+    <span class="badge badge-idle" id="fw-badge">idle</span>
+  </div>
+  <div class="deploy-grid">
+    <div class="deploy-card" onclick="uploadFW('ps3fw')" id="ps3fw-btn">
+      <span class="ic">&#127918;</span>
+      <h3>PS3 Firmware</h3>
+      <p>Upload PS3UPDAT.PUP v4.93 to PS5SX3</p>
+    </div>
+    <div class="deploy-card" onclick="uploadFW('ps2bios')" id="ps2bios-btn">
+      <span class="ic">&#128190;</span>
+      <h3>PS2 BIOS</h3>
+      <p>Upload OpenPS2BIOS 0.8 to PCSX2</p>
+    </div>
+  </div>
+  <div id="fw-status" class="detail-text"></div>
+</div>
+
 <!-- Payloads -->
 <div class="glass">
   <div class="row">
@@ -597,6 +685,32 @@ async function sendOne(path) {
   }).then(r => r.json());
   toast(r.ok ? 'Sent!' : 'Failed: ' + r.error, 3000);
   refresh();
+}
+
+async function uploadFW(which) {
+  const names = {ps3fw: 'PS3 Firmware', ps2bios: 'PS2 BIOS'};
+  const btn = document.getElementById(which + '-btn');
+  btn.querySelector('h3').textContent = 'Uploading...';
+  btn.setAttribute('disabled','');
+  toast('Uploading ' + names[which] + ' via FTP...');
+  try {
+    const r = await fetch('/api/upload-fw', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({which})
+    }).then(r => r.json());
+    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.querySelector('h3').textContent=names[which]; btn.removeAttribute('disabled'); return; }
+    const poll = setInterval(async () => {
+      try {
+        const s = await fetch('/api/upload-fw/status').then(r => r.json());
+        document.getElementById('fw-status').textContent = s.detail || '';
+        const badge = document.getElementById('fw-badge');
+        badge.textContent = s.state; badge.className = 'badge badge-' + s.state;
+        if (s.state === 'done') { clearInterval(poll); toast(names[which]+' uploaded!', 4000); btn.querySelector('h3').textContent=names[which]; btn.removeAttribute('disabled'); }
+        else if (s.state === 'failed') { clearInterval(poll); toast('Failed: '+s.detail, 4000); btn.querySelector('h3').textContent=names[which]; btn.removeAttribute('disabled'); }
+      } catch(e) {}
+    }, 2000);
+  } catch(e) { toast('Error: '+e, 3000); btn.querySelector('h3').textContent=names[which]; btn.removeAttribute('disabled'); }
 }
 
 async function deployApps() {
@@ -743,6 +857,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.respond_json({"lines": lines})
         elif self.path == "/api/deploy-apps/status":
             self.respond_json(deploy_apps_status)
+        elif self.path == "/api/upload-fw/status":
+            self.respond_json(fw_upload_status)
         else:
             self.send_error(404)
 
@@ -770,6 +886,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             set_autodeploy(not autodeploy_enabled())
             log(f"Auto-deploy {'enabled' if autodeploy_enabled() else 'disabled'}")
             self.respond_json({"enabled": autodeploy_enabled()})
+        elif self.path == "/api/upload-fw":
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length)) if length else {}
+            which = body.get("which", "")
+            if which == "ps3fw":
+                if start_fw_upload(PS3_FW_LOCAL, PS3_FW_REMOTE, "PS3 Firmware v4.93"):
+                    self.respond_json({"ok": True})
+                else:
+                    self.respond_json({"ok": False, "error": "upload already running"})
+            elif which == "ps2bios":
+                if start_fw_upload(PS2_BIOS_LOCAL, PS2_BIOS_REMOTE, "OpenPS2BIOS 0.8"):
+                    self.respond_json({"ok": True})
+                else:
+                    self.respond_json({"ok": False, "error": "upload already running"})
+            else:
+                self.respond_json({"ok": False, "error": "unknown firmware type"})
         else:
             self.send_error(404)
 

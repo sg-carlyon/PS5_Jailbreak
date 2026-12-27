@@ -237,6 +237,7 @@ def start_fw_upload(local_path, remote_path, label):
 
 GAME_DIRS = {
     "ps2": "/data/PCSX2/games",
+    "ps4": "/data/homebrew",
     "wii": "/data/porpoise/games",
     "ps3": "/data/homebrew/PPSA99303/rpcs3/games",
     "ps5": "/data/homebrew",
@@ -251,6 +252,7 @@ NAS_SMB_PROTO = "SMB3"
 NAS_PS5_MAP = {
     "PS2": "ps2",
     "PS3": "ps3",
+    "PS4": "ps4",
     "PS5": "ps5",
     "Wii": "wii",
 }
@@ -853,9 +855,10 @@ header .sub { font-size: 11px; color: var(--dim); margin-top: 2px; letter-spacin
   </div>
   <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
     <button class="pill pill-ghost active" id="gf-ps2" onclick="setGameDir('ps2')">PS2</button>
-    <button class="pill pill-ghost" id="gf-wii" onclick="setGameDir('wii')">Wii/GC</button>
     <button class="pill pill-ghost" id="gf-ps3" onclick="setGameDir('ps3')">PS3</button>
+    <button class="pill pill-ghost" id="gf-ps4" onclick="setGameDir('ps4')">PS4</button>
     <button class="pill pill-ghost" id="gf-ps5" onclick="setGameDir('ps5')">PS5</button>
+    <button class="pill pill-ghost" id="gf-wii" onclick="setGameDir('wii')">Wii/GC</button>
   </div>
   <div id="gf-dirinfo" style="font-size:11px;color:var(--dim);margin-bottom:8px"></div>
   <input type="text" id="gf-url" placeholder="Paste download URL..." style="
@@ -990,12 +993,12 @@ async function sendOne(path) {
 }
 
 let gameDir = 'ps2';
-const gameDirPaths = {ps2: '/data/PCSX2/games', wii: '/data/porpoise/games', ps3: '/data/homebrew/PPSA99303/rpcs3/games', ps5: '/data/homebrew'};
-const gameDirLabels = {ps2: 'PS2 ISOs → /data/PCSX2/games/', wii: 'Wii/GC ISOs → /data/porpoise/games/', ps3: 'PS3 games → rpcs3/games/', ps5: 'PS5 FPKGs → /data/homebrew/'};
+const gameDirPaths = {ps2: '/data/PCSX2/games', ps3: '/data/homebrew/PPSA99303/rpcs3/games', ps4: '/data/homebrew', ps5: '/data/homebrew', wii: '/data/porpoise/games'};
+const gameDirLabels = {ps2: 'PS2 ISOs → /data/PCSX2/games/', ps3: 'PS3 games → rpcs3/games/', ps4: 'PS4 FPKGs → /data/homebrew/', ps5: 'PS5 FPKGs → /data/homebrew/', wii: 'Wii/GC ISOs → /data/porpoise/games/'};
 
 function setGameDir(d) {
   gameDir = d;
-  ['ps2','wii','ps3','ps5'].forEach(k => {
+  ['ps2','ps3','ps4','ps5','wii'].forEach(k => {
     const btn = document.getElementById('gf-'+k);
     btn.className = 'pill pill-ghost' + (k===d ? ' active' : '');
   });

@@ -281,6 +281,16 @@ NAS_APPS = [
         "github_url": "https://github.com/JVK3R/JobeesLair/releases/download/v1.0.0/JobeesLair.exfat",
         "single_file": True,
     },
+    {
+        "key": "blackbox",
+        "name": "BlackBox v2.2.0",
+        "desc": "Store — 3000+ games, PKG/RAR/ZIP/7z/exFAT, phone panel, 21 langs",
+        "nas_path": "",
+        "ps5_path": "/data/homebrew/BlackBox-2.2.0.exfat",
+        "icon": "&#128230;",
+        "github_url": "https://github.com/D3ATHLY/blackbox/releases/download/2.2.0/BlackBox-2.2.0.exfat",
+        "single_file": True,
+    },
 ]
 
 NAS_BIOS_FILES = [

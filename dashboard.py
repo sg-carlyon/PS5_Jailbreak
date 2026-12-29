@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """PS5 Kraken Dashboard — web UI + auto-deploy watcher.
 
-Serves a mobile-friendly dashboard on :8080 and watches for HEN
-to come online (port 5055). When detected, auto-sends payloads
-with 5-second gaps.
+Serves a mobile-friendly dashboard on :8080 and watches for HEN to come
+online. When detected, sends the payloads and installs any missing apps.
 """
 
 import http.server
@@ -11,13 +10,16 @@ import json
 import os
 import re
 import socket
-import shutil
 import subprocess
+import tarfile
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from ftplib import FTP, error_perm
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 LISTEN_PORT = 8080
@@ -27,15 +29,20 @@ FLAG_FILE = Path("/tmp/ps5-autodeploy-done")
 LOG_FILE = Path("/tmp/ps5-dashboard.log")
 AUTODEPLOY_ENABLED_FILE = Path("/tmp/ps5-autodeploy-enabled")
 
+NEXHEN_PORT = 9028
+HEN_PORTS = (NEXHEN_PORT, 5055)  # nexHEN, AniketosHEN
 PAYLOAD_DELAY = 5  # seconds between payloads
+INSTALLER_DELAY = 8  # lets the loader settle after an installer starts
 
 AUTODEPLOY_PAYLOADS = [
     ("Payload Manager", "payload-manager/pldmgr_v0.6.6.elf"),
     ("ShadowMountPlus", "shadowmountplus/shadowmountplus.elf"),
-    ("Prism5", "prism5/prism5-a7c0ed9.elf"),
 ]
 
 DEPLOY_APPS_SCRIPT = Path("/opt/ps5-deploy/deploy-all.py")
+APPS_DIR = Path("/opt/ps5-kraken/apps")
+SHELL_PORT = 2323
+CONTAINER_IP = os.environ.get("CONTAINER_IP", "192.168.0.61")
 
 PS3_FW_LOCAL = ARTIFACTS / "ps5sx3" / "PS3UPDAT.PUP"
 PS3_FW_REMOTE = "/data/homebrew/PPSA99303/rpcs3/games/PS3UPDAT.PUP"
@@ -43,11 +50,7 @@ PS2_BIOS_LOCAL = ARTIFACTS / "ps2bios" / "OpenPS2BIOS-0.8.bin"
 PS2_BIOS_REMOTE = "/data/PCSX2/bios/OpenPS2BIOS.bin"
 FTP_PORT = int(os.environ.get("FTP_PORT", "2121"))
 
-# After the elfldr payloads, also run the app-file deployer (Playden 0.14, Porpoise,
-# PS5SX2, SMP, ProsperoStore, RecompStore, AIO-Activator, HEN allowlist).
-# deploy-all.py starts FTP itself (sends ftpsrv to elfldr if 2121 isn't answering),
-# so the dashboard no longer waits for FTP. Set RUN_APPS_AFTER_AUTODEPLOY=0 for
-# payloads-only auto-deploy.
+# Set RUN_APPS_AFTER_AUTODEPLOY=0 for payloads-only auto-setup.
 RUN_APPS_AFTER_AUTODEPLOY = os.environ.get("RUN_APPS_AFTER_AUTODEPLOY", "1") != "0"
 APPS_DELAY = int(os.environ.get("APPS_DELAY_SECS", "5"))
 SEND_TRIES = 3
@@ -55,7 +58,6 @@ SEND_TRIES = 3
 log_lines = []
 lock = threading.Lock()
 watcher_status = {"state": "idle", "detail": ""}
-deploy_apps_status = {"state": "idle", "detail": ""}
 
 
 def log(msg):
@@ -77,35 +79,32 @@ def port_open(host, port, timeout=1.0):
         return False
 
 
-def ps5_status():
-    elfldr = port_open(PS5_IP, 9021, 0.5)
-    hen = port_open(PS5_IP, 5055, 0.5)
-    health = port_open(PS5_IP, 9048, 0.5)
-    prism = port_open(PS5_IP, 8787, 0.5)
+def hen_up(timeout=1.0):
+    return any(port_open(PS5_IP, p, timeout) for p in HEN_PORTS)
 
+
+def ps5_status():
+    ports = {"loader": 9021, "nexhen": NEXHEN_PORT, "aniketos": 5055, "ftp": FTP_PORT, "prism5": 8787}
+    with ThreadPoolExecutor(len(ports)) as pool:
+        up = dict(zip(ports, pool.map(lambda p: port_open(PS5_IP, p, 0.5), ports.values())))
+    hen = "nexHEN" if up["nexhen"] else "AniketosHEN" if up["aniketos"] else ""
     if hen:
-        state = "jailbroken"
-    elif elfldr:
+        state = "ready"
+    elif up["loader"]:
         state = "exploited"
     else:
         state = "offline"
-
     return {
         "state": state,
         "ip": PS5_IP,
-        "ports": {
-            "9021_elfldr": elfldr,
-            "5055_hen": hen,
-            "9048_health": health,
-            "8787_prism5": prism,
-        },
-        "autodeploy_done": FLAG_FILE.exists(),
+        "hen": hen,
+        "services": {"Loader": up["loader"], "HEN": bool(hen), "FTP": up["ftp"], "Prism5": up["prism5"]},
     }
 
 
 def send_payload(elf_path):
-    path = ARTIFACTS / elf_path
-    if not path.exists():
+    path = (ARTIFACTS / elf_path).resolve()
+    if not path.is_relative_to(ARTIFACTS.resolve()) or not path.is_file():
         return False, f"File not found: {path}"
 
     data = path.read_bytes()
@@ -143,41 +142,33 @@ def deploy_all():
     return True
 
 
-def deploy_apps_worker():
-    global deploy_apps_status
-    deploy_apps_status = {"state": "running", "detail": "Starting batch deploy..."}
-    log("=== Batch app deploy started ===")
-    try:
-        proc = subprocess.Popen(
-            ["python3", str(DEPLOY_APPS_SCRIPT)],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, env={**os.environ, "PS5_IP": PS5_IP},
-        )
-        for line in proc.stdout:
-            line = line.rstrip()
-            if line:
-                log(f"DEPLOY: {line}")
-                deploy_apps_status["detail"] = line[-120:]
-        proc.wait(timeout=600)
-        if proc.returncode == 0:
-            deploy_apps_status = {"state": "done", "detail": "All apps deployed"}
-            log("=== Batch app deploy complete ===")
-        else:
-            deploy_apps_status = {"state": "failed", "detail": f"Exit code {proc.returncode}"}
-            log(f"=== Batch app deploy failed (exit {proc.returncode}) ===")
-    except Exception as e:
-        deploy_apps_status = {"state": "failed", "detail": str(e)}
-        log(f"=== Batch app deploy error: {e} ===")
+SCRIPT_STEPS = {"playden", "porpoise", "ps5lm", "ps2", "smp", "stores", "recomp", "activator", "allowlist"}
 
 
-def start_deploy_apps():
-    if deploy_apps_status.get("state") == "running":
-        return False
-    threading.Thread(target=deploy_apps_worker, daemon=True).start()
-    return True
+def run_deploy_script(steps, on_line=None):
+    """Run only the given deploy-all.py steps. Returns the failed step lines."""
+    skip = ",".join(sorted(SCRIPT_STEPS - set(steps)))
+    proc = subprocess.Popen(
+        ["python3", str(DEPLOY_APPS_SCRIPT)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, env={**os.environ, "PS5_IP": PS5_IP, "SKIP": skip},
+    )
+    failed = []
+    for line in proc.stdout:
+        line = line.rstrip()
+        if not line or line.startswith("[SKIP]"):
+            continue
+        log(f"DEPLOY: {line}")
+        if line.startswith(("[FAIL]", "[ABORT]")):
+            failed.append(line.split("]", 1)[1].strip())
+        if on_line:
+            on_line(line)
+    if proc.wait() != 0 and not failed:
+        failed.append(f"deployer exited with code {proc.returncode}")
+    return failed
 
 
-fw_upload_status = {"state": "idle", "detail": ""}
+fw_upload_status = {"state": "idle", "detail": "", "progress": ""}
 
 
 def ftp_connect_dash():
@@ -202,27 +193,134 @@ def ftp_mkdirs_dash(ftp, path):
             pass
 
 
+def ftp_store(ftp, remote_path, src, total=0, on_progress=None):
+    """Upload to a .part name and rename, so a cut-off transfer never looks complete."""
+    sent = [0]
+
+    def on_block(data):
+        sent[0] += len(data)
+        if on_progress:
+            on_progress(sent[0], total)
+
+    part = remote_path + ".part"
+    ftp.storbinary("STOR " + part, src, blocksize=262144, callback=on_block)
+    if total and sent[0] != total:
+        raise OSError(f"transfer cut off at {sent[0]:,} of {total:,} bytes")
+    try:
+        ftp.delete(remote_path)
+    except error_perm:
+        pass
+    ftp.rename(part, remote_path)
+    return sent[0]
+
+
+def mb_progress(status):
+    def update(done, total):
+        mb = done // 1048576
+        status["progress"] = f"{mb}/{total // 1048576} MB ({done * 100 // total}%)" if total else f"{mb} MB"
+    return update
+
+
+def url_to_ps5(url, remote_path, status):
+    req = Request(url, headers={"User-Agent": "ps5-dashboard"})
+    with urlopen(req, timeout=60) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        ftp = ftp_connect_dash()
+        try:
+            ftp_mkdirs_dash(ftp, remote_path.rsplit("/", 1)[0])
+            return ftp_store(ftp, remote_path, resp, total, mb_progress(status))
+        finally:
+            ftp.close()
+
+
+def smb_cmd(*args):
+    return ["smbclient", f"//{NAS_HOST}/{NAS_SHARE}", "-U", f"{NAS_USER}%{NAS_PASS}",
+            "-m", NAS_SMB_PROTO, *args]
+
+
+def smb_error(errfile):
+    errfile.seek(0)
+    lines = errfile.read().decode(errors="replace").strip().split("\n")
+    return f"NAS read failed: {lines[-1][:100] or 'unknown error'}"
+
+
+def nas_file_to_ps5(nas_path, remote_path, status):
+    folder, name = nas_path.rsplit("/", 1) if "/" in nas_path else ("", nas_path)
+    listing = nas_list_dir(folder)
+    if listing["error"]:
+        raise OSError(f"NAS: {listing['error']}")
+    entry = next((f for f in listing["items"] if f["name"] == name), None)
+    if not entry:
+        raise OSError(f"not found on NAS: {nas_path}")
+    ftp = ftp_connect_dash()
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(smb_cmd("-c", f'get "{nas_path}" -'), stdout=subprocess.PIPE, stderr=err)
+        try:
+            ftp_mkdirs_dash(ftp, remote_path.rsplit("/", 1)[0])
+            return ftp_store(ftp, remote_path, proc.stdout, entry["size"], mb_progress(status))
+        finally:
+            proc.kill()
+            proc.wait()
+            ftp.close()
+
+
+def nas_folder_to_ps5(nas_path, remote_dir, status):
+    """Stream a NAS folder straight to the PS5; nothing is staged on disk."""
+    prefix = nas_path.strip("/") + "/"
+    ftp = ftp_connect_dash()
+    made = set()
+    count = size = 0
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(smb_cmd("-D", nas_path, "-Tc", "-"), stdout=subprocess.PIPE, stderr=err)
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+                for member in tar:
+                    if not member.isfile():
+                        continue
+                    rel = member.name.removeprefix("./").lstrip("/").removeprefix(prefix)
+                    if ".." in rel.split("/"):
+                        raise OSError(f"unsafe path from NAS: {rel}")
+                    remote = f"{remote_dir}/{rel}"
+                    parent = remote.rsplit("/", 1)[0]
+                    if parent not in made:
+                        ftp_mkdirs_dash(ftp, parent)
+                        made.add(parent)
+                    status["detail"] = rel.rsplit("/", 1)[-1]
+                    base = size
+
+                    def on_progress(done, _total):
+                        status["progress"] = f"{count} files, {(base + done) // 1048576} MB"
+
+                    size += ftp_store(ftp, remote, tar.extractfile(member), member.size, on_progress)
+                    count += 1
+            if proc.wait(timeout=60) != 0 or not count:
+                raise OSError(smb_error(err))
+        except tarfile.TarError:
+            raise OSError(smb_error(err))
+        finally:
+            proc.kill()
+            proc.wait()
+            ftp.close()
+    return count
+
+
 def upload_firmware_worker(local_path, remote_path, label):
     global fw_upload_status
-    fw_upload_status = {"state": "running", "detail": f"Uploading {label}..."}
-    log(f"=== Uploading {label} via FTP ===")
+    fw_upload_status = {"state": "running", "detail": f"Uploading {label}...", "progress": ""}
+    log(f"=== Uploading {label} ===")
     try:
-        if not local_path.exists():
-            fw_upload_status = {"state": "failed", "detail": f"{label} file not found on server"}
-            log(f"  {label} not found at {local_path}")
-            return
-        size_mb = local_path.stat().st_size / 1024 / 1024
-        log(f"  {local_path.name} ({size_mb:.1f} MB) -> {remote_path}")
+        total = local_path.stat().st_size
         ftp = ftp_connect_dash()
-        remote_dir = "/".join(remote_path.split("/")[:-1])
-        ftp_mkdirs_dash(ftp, remote_dir)
-        with open(local_path, "rb") as f:
-            ftp.storbinary("STOR " + remote_path, f)
-        ftp.quit()
-        fw_upload_status = {"state": "done", "detail": f"{label} uploaded ({size_mb:.0f} MB)"}
-        log(f"=== {label} upload complete ===")
+        try:
+            ftp_mkdirs_dash(ftp, remote_path.rsplit("/", 1)[0])
+            with open(local_path, "rb") as f:
+                ftp_store(ftp, remote_path, f, total, mb_progress(fw_upload_status))
+        finally:
+            ftp.close()
+        fw_upload_status = {"state": "done", "detail": f"{label} uploaded", "progress": ""}
+        log(f"=== {label} uploaded ===")
     except Exception as e:
-        fw_upload_status = {"state": "failed", "detail": str(e)[:120]}
+        fw_upload_status = {"state": "failed", "detail": str(e)[:160], "progress": ""}
         log(f"=== {label} upload failed: {e} ===")
 
 
@@ -238,13 +336,20 @@ def start_fw_upload(local_path, remote_path, label):
 
 GAME_DIRS = {
     "ps2": "/data/PCSX2/games",
-    "ps4": "/data/homebrew",
+    "ps4": "/data/nexHEN/pkgs",
     "wii": "/data/porpoise/games",
     "ps3": "/data/homebrew/PPSA99303/rpcs3/games",
     "ps5": "/data/homebrew",
     "wiiu": "/data/cemu/games",
     "switch": "/data/eden/roms",
 }
+PKG_DIR = "/data/nexHEN/pkgs"  # listed by nexHEN's Package Installer
+
+
+def game_target(platform, filename):
+    return PKG_DIR if filename.lower().endswith(".pkg") else GAME_DIRS[platform]
+
+
 UPLOADS_DIR = Path("/opt/ps5-kraken/uploads")
 
 NAS_HOST = os.environ.get("NAS_HOST", "192.168.0.1")
@@ -262,35 +367,41 @@ NAS_PS5_MAP = {
     "Switch": "switch",
 }
 
-NAS_APPS = [
-    {
-        "key": "playtendoh",
-        "name": "Playtendoh v5.1.0",
-        "desc": "Wii U + Switch + 3DS + DS (Cemu + Eden + Azahar + melonDS)",
-        "nas_path": "PS5/PPSA99360-Playtendoh",
-        "ps5_path": "/data/homebrew/PPSA99360",
-        "icon": "&#127918;",
-    },
-    {
-        "key": "jobeeslair",
-        "name": "Jobee'sLair v1.0",
-        "desc": "On-console store — 2500+ games, TorBox debrid, phone companion",
-        "nas_path": "",
-        "ps5_path": "/data/homebrew/JobeesLair.exfat",
-        "icon": "&#128722;",
-        "github_url": "https://github.com/JVK3R/JobeesLair/releases/download/v1.0.0/JobeesLair.exfat",
-        "single_file": True,
-    },
-    {
-        "key": "blackbox",
-        "name": "BlackBox v2.2.0",
-        "desc": "Store — 3000+ games, PKG/RAR/ZIP/7z/exFAT, phone panel, 21 langs",
-        "nas_path": "",
-        "ps5_path": "/data/homebrew/BlackBox-2.2.0.exfat",
-        "icon": "&#128230;",
-        "github_url": "https://github.com/D3ATHLY/blackbox/releases/download/2.2.0/BlackBox-2.2.0.exfat",
-        "single_file": True,
-    },
+# One of step (deploy-all.py), elf (installer payload), nas (folder) or url (single file).
+APPS = [
+    {"key": "ps5sx2", "group": "Emulators", "name": "PS5SX2", "desc": "PlayStation 2",
+     "title": "PPSA99203", "step": "ps2"},
+    {"key": "ps5sx3", "group": "Emulators", "name": "PS5SX3", "desc": "PlayStation 3 (also needs PS3 firmware, below)",
+     "title": "PPSA99303", "elf": "ps5sx3/PS5SX3-Installer.elf"},
+    {"key": "porpoise", "group": "Emulators", "name": "Porpoise", "desc": "GameCube and Wii",
+     "title": "PPSA99764", "step": "porpoise"},
+    {"key": "playtendoh", "group": "Emulators", "name": "Playtendoh", "desc": "Wii U, Switch, 3DS and DS",
+     "title": "PPSA99360", "nas": "PS5/PPSA99360-Playtendoh"},
+    {"key": "playden", "group": "Emulators", "name": "Playden", "desc": "Your Steam, GOG and Epic PC games",
+     "title": "FAKE77031", "step": "playden"},
+    {"key": "recompstore", "group": "Stores", "name": "RecompStore", "desc": "Native ports, emulators and tools",
+     "title": "PPSA92000", "step": "recomp"},
+    {"key": "prosperostore", "group": "Stores", "name": "ProsperoStore", "desc": "Homebrew store",
+     "title": "PPSA99000", "step": "stores"},
+    {"key": "jobeeslair", "group": "Stores", "name": "Jobee'sLair", "desc": "Store with TorBox and phone companion (v1.0.1)",
+     "file": "/data/homebrew/JobeesLair.exfat",
+     "url": "https://github.com/JVK3R/JobeesLair/releases/download/v1.0.1/JobeesLair.exfat"},
+    {"key": "blackbox", "group": "Stores", "name": "BlackBox", "desc": "Store with phone panel (v2.2.0)",
+     "file": "/data/homebrew/BlackBox-2.2.0.exfat",
+     "url": "https://github.com/D3ATHLY/blackbox/releases/download/2.2.0/BlackBox-2.2.0.exfat"},
+    {"key": "overdrive", "group": "Stores", "name": "Overdrive", "desc": "Store with browser and TorBox (v1.2.0)",
+     "file": "/data/homebrew/Overdrive.exfat",
+     "url": "https://github.com/MyLuxy/overdrive/releases/download/v1.2.0/Overdrive.exfat"},
+    {"key": "pegasus", "group": "Stores", "name": "Pegasus DL+", "desc": "Download manager and file browser (v2.0.11)",
+     "file": "/data/homebrew/PPSA99998.ffpfsc",
+     "url": "https://github.com/pegasus-ps5/pegasus-dl/releases/download/native-v2.0.11/PPSA99998.ffpfsc"},
+    {"key": "ps5lm", "group": "Tools", "name": "PS5LM Plus", "desc": "Run AI models on the console (v0.8.3)",
+     "title": "PPSA99581"},
+    {"key": "prism5", "group": "Tools", "name": "Prism5",
+     "desc": "Upscaling and frame generation. Can crash apps; stays on until you reboot",
+     "elf": "prism5/prism5-a7c0ed9.elf", "manual": True},
+    {"key": "activator", "group": "Tools", "name": "AIO-Activator",
+     "desc": "Offline account activation. Run once, then reboot", "step": "activator", "manual": True},
 ]
 
 NAS_BIOS_FILES = [
@@ -325,107 +436,113 @@ NAS_BIOS_FILES = [
 ]
 
 xfer_status = {"state": "idle", "detail": "", "progress": ""}
+xfer_lock = threading.Lock()
+app_lock = threading.Lock()
 sync_status = {"state": "idle", "detail": "", "results": []}
 deploy_app_status = {"state": "idle", "detail": "", "progress": ""}
 
 
-def xfer_worker(url, target_dir, filename):
+def start_xfer(label, job):
+    """Run one game transfer in the background. job(status) does the work."""
     global xfer_status
-    xfer_status = {"state": "running", "detail": f"Connecting...", "progress": ""}
-    log(f"=== Game file transfer: {filename} -> {target_dir} ===")
+    if not xfer_lock.acquire(blocking=False):
+        return False
+    xfer_status = {"state": "running", "detail": f"{label}...", "progress": ""}
+
+    def worker():
+        global xfer_status
+        log(f"=== Transfer: {label} ===")
+        try:
+            xfer_status = {"state": "done", "detail": job(xfer_status) or f"{label} is on the PS5", "progress": ""}
+        except Exception as e:
+            xfer_status = {"state": "failed", "detail": f"{label}: {e}"[:200], "progress": ""}
+        finally:
+            xfer_lock.release()
+        log(f"=== Transfer {xfer_status['state']}: {xfer_status['detail']} ===")
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def local_to_ps5(local_path, remote_path, status):
+    ftp = ftp_connect_dash()
     try:
-        ftp = ftp_connect_dash()
-        ftp_mkdirs_dash(ftp, target_dir)
-        req = Request(url, headers={"User-Agent": "ps5-kraken/1.0"})
-        resp = urlopen(req, timeout=60)
-        total = int(resp.headers.get("Content-Length", 0))
-        remote_path = target_dir.rstrip("/") + "/" + filename
-        uploaded = [0]
-
-        def on_block(data):
-            uploaded[0] += len(data)
-            if total > 0:
-                pct = uploaded[0] * 100 // total
-                mb = uploaded[0] // (1024 * 1024)
-                total_mb = total // (1024 * 1024)
-                xfer_status["detail"] = f"Uploading {filename}"
-                xfer_status["progress"] = f"{mb}/{total_mb} MB ({pct}%)"
-            else:
-                xfer_status["progress"] = f"{uploaded[0] // (1024 * 1024)} MB"
-
-        xfer_status["detail"] = f"Uploading {filename}..."
-        ftp.storbinary("STOR " + remote_path, resp, blocksize=65536, callback=on_block)
-        ftp.quit()
-        resp.close()
-        final = xfer_status["progress"] or f"{uploaded[0] // (1024 * 1024)} MB"
-        xfer_status = {"state": "done", "detail": f"Uploaded {filename} ({final})", "progress": ""}
-        log(f"=== Game file uploaded: {filename} -> {remote_path} ({uploaded[0]:,} B) ===")
-    except Exception as e:
-        xfer_status = {"state": "failed", "detail": str(e)[:120], "progress": ""}
-        log(f"=== Game file upload failed: {e} ===")
-
-
-def xfer_local_worker(local_path, target_dir, filename):
-    global xfer_status
-    xfer_status = {"state": "running", "detail": f"Uploading {filename}...", "progress": ""}
-    log(f"=== Local file transfer: {filename} -> {target_dir} ===")
-    try:
-        ftp = ftp_connect_dash()
-        ftp_mkdirs_dash(ftp, target_dir)
-        total = os.path.getsize(local_path)
-        remote_path = target_dir.rstrip("/") + "/" + filename
-        uploaded = [0]
-
-        def on_block(data):
-            uploaded[0] += len(data)
-            pct = uploaded[0] * 100 // total if total else 0
-            mb = uploaded[0] // (1024 * 1024)
-            total_mb = total // (1024 * 1024)
-            xfer_status["detail"] = f"Uploading {filename}"
-            xfer_status["progress"] = f"{mb}/{total_mb} MB ({pct}%)"
-
+        ftp_mkdirs_dash(ftp, remote_path.rsplit("/", 1)[0])
         with open(local_path, "rb") as f:
-            ftp.storbinary("STOR " + remote_path, f, blocksize=65536, callback=on_block)
-        ftp.quit()
-        xfer_status = {"state": "done", "detail": f"Uploaded {filename}", "progress": ""}
-        log(f"=== Local file uploaded: {filename} -> {remote_path} ({total:,} B) ===")
-    except Exception as e:
-        xfer_status = {"state": "failed", "detail": str(e)[:120], "progress": ""}
-        log(f"=== Local file upload failed: {e} ===")
+            ftp_store(ftp, remote_path, f, os.path.getsize(local_path), mb_progress(status))
+    finally:
+        ftp.close()
 
 
-def start_xfer_url(url, target_dir, filename):
-    if xfer_status.get("state") == "running":
-        return False
-    threading.Thread(target=xfer_worker, args=(url, target_dir, filename), daemon=True).start()
-    return True
+def nas_item_to_ps5(item, status):
+    platform, name = item["game_key"], item["name"]
+    if item.get("is_dir"):
+        nas_folder_to_ps5(item["nas_path"], f"{GAME_DIRS[platform]}/{name}", status)
+    else:
+        nas_file_to_ps5(item["nas_path"], f"{game_target(platform, name)}/{name}", status)
 
 
-def start_xfer_local(local_path, target_dir, filename):
-    if xfer_status.get("state") == "running":
-        return False
-    threading.Thread(target=xfer_local_worker, args=(local_path, target_dir, filename), daemon=True).start()
-    return True
+def sync_items(items, status):
+    failed = []
+    for i, item in enumerate(items, 1):
+        status.update(detail=f"{i} of {len(items)}: {item['name']}", progress="")
+        try:
+            nas_item_to_ps5(item, status)
+        except Exception as e:
+            log(f"  {item['name']} failed: {e}")
+            failed.append(f"{item['name']} ({e})")
+    if failed:
+        raise OSError(f"{len(failed)} of {len(items)} failed: " + "; ".join(failed))
+    return f"{len(items)} game{'s' if len(items) != 1 else ''} copied to the PS5"
 
 
 def ftp_list_dir(remote_dir):
+    """List a PS5 folder. A missing folder is empty; an unreachable PS5 raises."""
+    ftp = ftp_connect_dash()
     try:
-        ftp = ftp_connect_dash()
-        ftp.cwd(remote_dir)
-        items = []
+        try:
+            ftp.cwd(remote_dir)
+        except error_perm:
+            return []
         lines = []
         ftp.retrlines("LIST", lines.append)
-        for line in lines:
-            parts = line.split(None, 8)
-            if len(parts) >= 9:
-                name = parts[8]
-                is_dir = line.startswith("d")
-                size = int(parts[4]) if not is_dir else 0
-                items.append({"name": name, "size": size, "is_dir": is_dir})
-        ftp.quit()
-        return items
-    except Exception:
-        return []
+    finally:
+        ftp.close()
+    items = []
+    for line in lines:
+        parts = line.split(None, 8)
+        if len(parts) >= 9 and parts[8] not in (".", ".."):
+            is_dir = line.startswith("d")
+            items.append({"name": parts[8], "size": 0 if is_dir else int(parts[4]), "is_dir": is_dir})
+    return items
+
+
+def _ftp_rmdir(ftp, path):
+    lines = []
+    ftp.retrlines(f"LIST {path}", lines.append)
+    for line in lines:
+        parts = line.split(None, 8)
+        if len(parts) < 9 or parts[8] in (".", ".."):
+            continue
+        child = f"{path}/{parts[8]}"
+        if line.startswith("d"):
+            _ftp_rmdir(ftp, child)
+        else:
+            ftp.delete(child)
+    ftp.rmd(path)
+
+
+def ftp_delete_recursive(remote_path):
+    ftp = ftp_connect_dash()
+    try:
+        try:
+            ftp.delete(remote_path)
+            return
+        except error_perm:
+            pass
+        _ftp_rmdir(ftp, remote_path)
+    finally:
+        ftp.close()
 
 
 def list_local_uploads():
@@ -482,57 +599,14 @@ def nas_list_dir(subdir=""):
         return {"error": str(e)[:120], "items": []}
 
 
-def nas_to_ps5_worker(nas_path, target_dir, filename):
-    global xfer_status
-    xfer_status = {"state": "running", "detail": "Downloading from NAS...", "progress": ""}
-    log(f"=== NAS -> PS5: {nas_path} -> {target_dir}/{filename} ===")
-    tmp = Path("/tmp") / f"nas_xfer_{filename}"
-    try:
-        if not NAS_PASS:
-            xfer_status = {"state": "failed", "detail": "NAS_PASS not set", "progress": ""}
-            return
-        cmd = [
-            "smbclient", f"//{NAS_HOST}/{NAS_SHARE}",
-            "-U", f"{NAS_USER}%{NAS_PASS}",
-            "-m", NAS_SMB_PROTO,
-            "-c", f'get "{nas_path}" "{tmp}"',
-        ]
-        xfer_status["detail"] = f"Downloading {filename} from NAS..."
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-        if proc.returncode != 0 or not tmp.exists():
-            err = proc.stderr.strip().split("\n")[-1] if proc.stderr.strip() else "download failed"
-            xfer_status = {"state": "failed", "detail": err[:120], "progress": ""}
-            log(f"=== NAS download failed: {err} ===")
-            return
-        size_mb = tmp.stat().st_size / (1024 * 1024)
-        xfer_status["detail"] = f"Uploading {filename} to PS5 ({size_mb:.0f} MB)..."
-        log(f"  NAS download complete ({size_mb:.0f} MB), uploading to PS5...")
-        xfer_local_worker(str(tmp), target_dir, filename)
-    except subprocess.TimeoutExpired:
-        xfer_status = {"state": "failed", "detail": "NAS download timed out (30 min)", "progress": ""}
-        log("=== NAS download timed out ===")
-    except Exception as e:
-        xfer_status = {"state": "failed", "detail": str(e)[:120], "progress": ""}
-        log(f"=== NAS transfer error: {e} ===")
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-
-
-def start_nas_transfer(nas_path, target_dir, filename):
-    if xfer_status.get("state") == "running":
-        return False
-    threading.Thread(
-        target=nas_to_ps5_worker, args=(nas_path, target_dir, filename),
-        daemon=True,
-    ).start()
-    return True
-
-
 def sync_check_worker():
     global sync_status
     sync_status = {"state": "running", "detail": "Scanning...", "results": []}
     log("=== Sync check: NAS vs PS5 ===")
+    if not port_open(PS5_IP, FTP_PORT, 2):
+        sync_status = {"state": "failed", "detail": "The PS5 is not reachable. Jailbreak it first.", "results": []}
+        return
+    app_folders = {a["nas"] for a in APPS if a.get("nas")}
     results = []
     total_missing = 0
     for nas_folder, game_key in NAS_PS5_MAP.items():
@@ -542,14 +616,20 @@ def sync_check_worker():
             results.append({"platform": nas_folder, "game_key": game_key,
                             "error": nas_result["error"], "missing": []})
             continue
-        nas_items = {f["name"]: f for f in nas_result["items"]}
-        ps5_dir = GAME_DIRS[game_key]
-        ps5_list = ftp_list_dir(ps5_dir)
-        ps5_names = {f["name"].lower() for f in ps5_list}
+        nas_items = {f["name"]: f for f in nas_result["items"]
+                     if f"{nas_folder}/{f['name']}" not in app_folders}
+        try:
+            ps5_list = [f for d in sorted({GAME_DIRS[game_key], game_target(game_key, ".pkg")})
+                        for f in ftp_list_dir(d)]
+        except Exception as e:
+            sync_status = {"state": "failed", "detail": f"Lost the PS5 connection: {e}"[:160], "results": []}
+            return
+        ps5_names = {f["name"].lower() for f in ps5_list if not f["name"].endswith(".part")}
+        ps5_bases = {os.path.splitext(n)[0] for n in ps5_names}
         missing = []
         for name, info in sorted(nas_items.items()):
             base = os.path.splitext(name)[0].lower()
-            if name.lower() not in ps5_names and base not in {os.path.splitext(n)[0] for n in ps5_names}:
+            if name.lower() not in ps5_names and base not in ps5_bases:
                 missing.append({
                     "name": name, "size": info["size"],
                     "is_dir": info.get("is_dir", False),
@@ -572,233 +652,176 @@ def start_sync_check():
     return True
 
 
-def folder_to_ps5_worker(nas_path, target_dir, folder_name):
-    global xfer_status
-    xfer_status = {"state": "running", "detail": f"Downloading {folder_name}...", "progress": ""}
-    log(f"=== NAS folder -> PS5: {nas_path} -> {target_dir}/{folder_name} ===")
-    safe = folder_name.replace(" ", "_").replace("/", "_")[:40]
-    tar_path = Path(f"/tmp/nas_folder_{safe}.tar")
-    extract_dir = Path(f"/tmp/nas_folder_{safe}")
+def ps5_app_state():
+    """Map app key -> installed. Raises when FTP is not reachable."""
+    homebrew = {f["name"] for f in ftp_list_dir("/data/homebrew")}
+    state = {}
+    for app in APPS:
+        if app.get("manual"):
+            continue
+        if app.get("file"):
+            state[app["key"]] = app["file"].rsplit("/", 1)[1] in homebrew
+        else:
+            state[app["key"]] = app["title"] in homebrew and any(
+                f["name"] == "eboot.bin" for f in ftp_list_dir("/data/homebrew/" + app["title"]))
+    return state
+
+
+def shell_deploy_app(title_id, status):
+    """Deploy an app to the PS5 via shell http_get from /opt/ps5-kraken/apps/."""
+    local_dir = APPS_DIR / title_id
+    if not local_dir.is_dir():
+        raise OSError(f"App directory not found: {local_dir}")
+
+    files = []
+    for root, dirs, filenames in os.walk(local_dir):
+        for f in filenames:
+            full = os.path.join(root, f)
+            rel = os.path.relpath(full, local_dir)
+            files.append(rel)
+
+    remote_base = f"/data/homebrew/{title_id}"
+    base_url = f"http://{CONTAINER_IP}:{LISTEN_PORT}/apps/{title_id}"
+
+    s = socket.create_connection((PS5_IP, SHELL_PORT), timeout=10)
+    s.settimeout(30)
+    time.sleep(0.5)
     try:
-        cmd = [
-            "smbclient", f"//{NAS_HOST}/{NAS_SHARE}",
-            "-U", f"{NAS_USER}%{NAS_PASS}",
-            "-m", NAS_SMB_PROTO,
-            "-D", nas_path,
-            "-Tc", str(tar_path),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-        if proc.returncode != 0 or not tar_path.exists():
-            err = proc.stderr.strip().split("\n")[-1] if proc.stderr.strip() else "download failed"
-            xfer_status = {"state": "failed", "detail": err[:120], "progress": ""}
-            return
-        if extract_dir.exists():
-            shutil.rmtree(extract_dir)
-        extract_dir.mkdir(parents=True)
-        subprocess.run(["tar", "xf", str(tar_path), "-C", str(extract_dir)],
-                       check=True, timeout=300)
-        tar_path.unlink()
-        all_files = [f for f in extract_dir.rglob("*") if f.is_file()]
-        total = len(all_files)
-        ps5_target = target_dir.rstrip("/") + "/" + folder_name
-        xfer_status["detail"] = f"Uploading {folder_name} ({total} files)..."
-        ftp = ftp_connect_dash()
-        ftp_mkdirs_dash(ftp, ps5_target)
-        uploaded = 0
-        for f in all_files:
-            rel = f.relative_to(extract_dir)
-            remote = ps5_target + "/" + str(rel)
-            remote_dir = "/".join(remote.split("/")[:-1])
-            ftp_mkdirs_dash(ftp, remote_dir)
-            with open(f, "rb") as fh:
-                ftp.storbinary("STOR " + remote, fh)
-            uploaded += 1
-            if uploaded % 3 == 0 or uploaded == total:
-                xfer_status["detail"] = f"{folder_name}: {rel.name}"
-                xfer_status["progress"] = f"{uploaded}/{total} files"
-        ftp.quit()
-        xfer_status = {"state": "done", "detail": f"Transferred {folder_name}", "progress": ""}
-        log(f"=== Folder transferred: {folder_name} ({uploaded} files) ===")
-    except Exception as e:
-        xfer_status = {"state": "failed", "detail": str(e)[:120], "progress": ""}
-        log(f"=== Folder transfer failed: {e} ===")
-    finally:
-        if tar_path.exists():
-            tar_path.unlink()
-        if extract_dir.exists():
-            shutil.rmtree(extract_dir, ignore_errors=True)
+        s.recv(4096)
+    except socket.timeout:
+        pass
+
+    def shell_run(cmd, wait=3):
+        s.sendall((cmd + "\n").encode())
+        time.sleep(wait)
+        out = b""
+        while True:
+            try:
+                chunk = s.recv(16384)
+                if not chunk:
+                    break
+                out += chunk
+            except socket.timeout:
+                break
+        return out.decode(errors="replace")
+
+    dirs_needed = set()
+    for f in files:
+        d = os.path.dirname(f)
+        while d:
+            dirs_needed.add(d)
+            d = os.path.dirname(d)
+
+    status.update(progress="Creating directories...")
+    shell_run(f"mkdir {remote_base}", wait=1)
+    for d in sorted(dirs_needed):
+        shell_run(f"mkdir {remote_base}/{d}", wait=1)
+
+    failed = []
+    for i, f in enumerate(sorted(files)):
+        pct = f"{i + 1}/{len(files)}"
+        status.update(progress=f"[{pct}] {f}")
+        log(f"  shell deploy [{pct}] {f}")
+        url = f"{base_url}/{f}"
+        dest = f"{remote_base}/{f}"
+        result = shell_run(f"http_get -o {dest} {url}", wait=8)
+        if "failed" in result.lower():
+            failed.append(f)
+            log(f"  FAILED: {f} — {result.strip()[:80]}")
+
+    s.close()
+
+    if failed:
+        raise OSError(f"{len(failed)} files failed: {', '.join(failed[:5])}")
+    return f"Installed {title_id} ({len(files)} files)"
 
 
-def sync_all_worker(items):
-    global xfer_status
-    total = len(items)
-    for i, item in enumerate(items):
-        xfer_status = {"state": "running",
-                       "detail": f"[{i+1}/{total}] {item['name']}...",
-                       "progress": f"{i}/{total} games"}
-        log(f"=== Sync {i+1}/{total}: {item['name']} ===")
+def install_app(app, status):
+    status.update(detail=f"Installing {app['name']}...", progress="")
+    if app.get("shell_deploy"):
+        shell_deploy_app(app["shell_deploy"], status)
+    elif app.get("step"):
+        failed = run_deploy_script({app["step"]}, lambda line: status.update(progress=line.strip()[:120]))
+        if failed:
+            raise OSError("; ".join(failed))
+        if app["step"] in ("ps2", "recomp", "activator"):
+            return f"{app['name']} started. Watch for its message on the PS5"
+    elif app.get("elf"):
+        ok, msg = send_payload(app["elf"])
+        if not ok:
+            raise OSError(msg)
+        return f"{app['name']} started. Watch for its message on the PS5"
+    elif app.get("nas"):
+        nas_folder_to_ps5(app["nas"], "/data/homebrew/" + app["title"], status)
+    else:
+        url_to_ps5(app["url"], app["file"], status)
+
+
+def install_missing(status):
+    """Install every app that is not on the PS5 yet. Returns a list of failures."""
+    if not port_open(PS5_IP, FTP_PORT, 2):
+        status.update(detail="Starting FTP on the PS5...", progress="")
+        failed = run_deploy_script(set())  # no steps: only makes sure FTP is up
+        if failed:
+            return failed
+    installed = ps5_app_state()
+    failed = []
+    if not port_open(PS5_IP, NEXHEN_PORT, 2):
+        failed += run_deploy_script({"allowlist"})  # only AniketosHEN uses the allowlist
+    for app in APPS:
+        if app.get("manual") or installed[app["key"]]:
+            continue
         try:
-            if item.get("is_dir"):
-                folder_to_ps5_worker(item["nas_path"],
-                                     GAME_DIRS[item["game_key"]], item["name"])
-            else:
-                nas_to_ps5_worker(item["nas_path"],
-                                  GAME_DIRS[item["game_key"]], item["name"])
+            install_app(app, status)
+            log(f"  {app['name']}: sent")
+            if app.get("elf") or app.get("step") in ("ps2", "recomp"):
+                time.sleep(INSTALLER_DELAY)
         except Exception as e:
-            log(f"  Sync item failed: {e}")
-        if xfer_status.get("state") == "failed":
-            log(f"  Skipping rest due to failure")
-            break
-    xfer_status = {"state": "done",
-                   "detail": f"Synced {i+1}/{total} games", "progress": ""}
-    log(f"=== Sync all complete ({i+1}/{total}) ===")
+            log(f"  {app['name']} failed: {e}")
+            failed.append(f"{app['name']}: {e}")
+    return failed
 
 
-def start_sync_all(items):
-    if xfer_status.get("state") == "running":
-        return False
-    threading.Thread(target=sync_all_worker, args=(items,), daemon=True).start()
-    return True
+def bios_to_ps5(bios, status):
+    nas_file_to_ps5(bios["nas_path"], bios["ps5_path"], status)
 
 
-def deploy_app_worker(app):
+def run_app_job(label, job):
+    """Run job(status) as the single active app job. Returns True on success, None if busy."""
     global deploy_app_status
-    deploy_app_status = {"state": "running", "detail": f"Downloading {app['name']}...", "progress": ""}
-    log(f"=== Deploying {app['name']} to PS5 ===")
-    if app.get("single_file") and app.get("github_url"):
-        tmp_file = Path(f"/tmp/nas_app_{app['key']}")
+    if not app_lock.acquire(blocking=False):
+        return None
+    try:
+        deploy_app_status = {"state": "running", "detail": f"{label}...", "progress": ""}
+        log(f"=== {label} ===")
         try:
-            req = Request(app["github_url"], headers={"User-Agent": "ps5-dashboard"})
-            with urlopen(req, timeout=600) as resp:
-                with open(tmp_file, "wb") as fh:
-                    total = int(resp.headers.get("Content-Length", 0))
-                    downloaded = 0
-                    while True:
-                        chunk = resp.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        downloaded += len(chunk)
-                        if total:
-                            pct = int(downloaded * 100 / total)
-                            deploy_app_status["progress"] = f"{downloaded // (1024*1024)}/{total // (1024*1024)} MB"
-                            deploy_app_status["detail"] = f"Downloading... {pct}%"
-            deploy_app_status["detail"] = f"Uploading to PS5..."
-            deploy_app_status["progress"] = ""
-            ftp = ftp_connect_dash()
-            remote_dir = "/".join(app["ps5_path"].split("/")[:-1])
-            ftp_mkdirs_dash(ftp, remote_dir)
-            with open(tmp_file, "rb") as fh:
-                ftp.storbinary("STOR " + app["ps5_path"], fh)
-            ftp.quit()
-            deploy_app_status = {"state": "done", "detail": f"Deployed {app['name']}", "progress": ""}
-            log(f"=== {app['name']} deployed ===")
+            detail = job(deploy_app_status) or f"{label}: done"
+            deploy_app_status = {"state": "done", "detail": detail, "progress": ""}
         except Exception as e:
-            deploy_app_status = {"state": "failed", "detail": str(e)[:120], "progress": ""}
-            log(f"=== Deploy failed: {e} ===")
-        finally:
-            if tmp_file.exists():
-                tmp_file.unlink()
-        return
-    tar_path = Path(f"/tmp/nas_app_{app['key']}.tar")
-    extract_dir = Path(f"/tmp/nas_app_{app['key']}")
-    try:
-        cmd = [
-            "smbclient", f"//{NAS_HOST}/{NAS_SHARE}",
-            "-U", f"{NAS_USER}%{NAS_PASS}",
-            "-m", NAS_SMB_PROTO,
-            "-D", app["nas_path"],
-            "-Tc", str(tar_path),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        if proc.returncode != 0 or not tar_path.exists():
-            err = proc.stderr.strip().split("\n")[-1] if proc.stderr.strip() else "download failed"
-            deploy_app_status = {"state": "failed", "detail": err[:120], "progress": ""}
-            return
-        deploy_app_status["detail"] = "Extracting..."
-        if extract_dir.exists():
-            shutil.rmtree(extract_dir)
-        extract_dir.mkdir(parents=True)
-        subprocess.run(["tar", "xf", str(tar_path), "-C", str(extract_dir)],
-                       check=True, timeout=120)
-        tar_path.unlink()
-        all_files = [f for f in extract_dir.rglob("*") if f.is_file()]
-        total = len(all_files)
-        log(f"  {total} files extracted, uploading to PS5...")
-        deploy_app_status["detail"] = f"Uploading to PS5 ({total} files)..."
-        ftp = ftp_connect_dash()
-        ftp_mkdirs_dash(ftp, app["ps5_path"])
-        uploaded = 0
-        for f in all_files:
-            rel = f.relative_to(extract_dir)
-            remote = app["ps5_path"].rstrip("/") + "/" + str(rel)
-            remote_dir = "/".join(remote.split("/")[:-1])
-            ftp_mkdirs_dash(ftp, remote_dir)
-            with open(f, "rb") as fh:
-                ftp.storbinary("STOR " + remote, fh)
-            uploaded += 1
-            if uploaded % 5 == 0 or uploaded == total:
-                deploy_app_status["detail"] = f"Uploading {rel.name}"
-                deploy_app_status["progress"] = f"{uploaded}/{total} files"
-        ftp.quit()
-        deploy_app_status = {"state": "done", "detail": f"Deployed {app['name']} ({uploaded} files)", "progress": ""}
-        log(f"=== {app['name']} deployed ({uploaded} files) ===")
-    except Exception as e:
-        deploy_app_status = {"state": "failed", "detail": str(e)[:120], "progress": ""}
-        log(f"=== Deploy failed: {e} ===")
+            deploy_app_status = {"state": "failed", "detail": f"{label}: {e}"[:300], "progress": ""}
+        log(f"=== {deploy_app_status['detail']} ===")
+        return deploy_app_status["state"] == "done"
     finally:
-        if tar_path.exists():
-            tar_path.unlink()
-        if extract_dir.exists():
-            shutil.rmtree(extract_dir, ignore_errors=True)
+        app_lock.release()
 
 
-def deploy_bios_worker(bios):
-    global deploy_app_status
-    deploy_app_status = {"state": "running", "detail": f"Downloading {bios['name']}...", "progress": ""}
-    log(f"=== Deploying {bios['name']} from NAS to PS5 ===")
-    tmp = Path(f"/tmp/nas_bios_{bios['key']}.bin")
-    try:
-        cmd = [
-            "smbclient", f"//{NAS_HOST}/{NAS_SHARE}",
-            "-U", f"{NAS_USER}%{NAS_PASS}",
-            "-m", NAS_SMB_PROTO,
-            "-c", f'get "{bios["nas_path"]}" "{tmp}"',
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if proc.returncode != 0 or not tmp.exists():
-            deploy_app_status = {"state": "failed", "detail": "NAS download failed", "progress": ""}
-            return
-        size_mb = tmp.stat().st_size / (1024 * 1024)
-        deploy_app_status["detail"] = f"Uploading to PS5 ({size_mb:.1f} MB)..."
-        ftp = ftp_connect_dash()
-        remote_dir = "/".join(bios["ps5_path"].split("/")[:-1])
-        ftp_mkdirs_dash(ftp, remote_dir)
-        with open(tmp, "rb") as f:
-            ftp.storbinary("STOR " + bios["ps5_path"], f)
-        ftp.quit()
-        deploy_app_status = {"state": "done", "detail": f"Deployed {bios['name']}", "progress": ""}
-        log(f"=== {bios['name']} deployed ===")
-    except Exception as e:
-        deploy_app_status = {"state": "failed", "detail": str(e)[:120], "progress": ""}
-        log(f"=== BIOS deploy failed: {e} ===")
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-
-
-def start_deploy_app(app):
-    if deploy_app_status.get("state") == "running":
+def start_app_job(label, job):
+    if app_lock.locked():
         return False
-    threading.Thread(target=deploy_app_worker, args=(app,), daemon=True).start()
+    threading.Thread(target=run_app_job, args=(label, job), daemon=True).start()
     return True
 
 
-def start_deploy_bios(bios):
-    if deploy_app_status.get("state") == "running":
-        return False
-    threading.Thread(target=deploy_bios_worker, args=(bios,), daemon=True).start()
-    return True
+def setup_job(status):
+    status["detail"] = "Sending payloads..."
+    if not deploy_all():
+        raise OSError("could not send the payloads; is the PS5 still jailbroken?")
+    if RUN_APPS_AFTER_AUTODEPLOY:
+        time.sleep(APPS_DELAY)
+        failed = install_missing(status)
+        if failed:
+            raise OSError("; ".join(failed))
+    return "Everything is set up. Installers may still be finishing on the PS5"
 
 
 def autodeploy_enabled():
@@ -812,60 +835,48 @@ def set_autodeploy(enabled):
         AUTODEPLOY_ENABLED_FILE.unlink()
 
 
+def wait_for_hen_offline():
+    """Return after about 30s without HEN, so a HEN reload does not count as a reboot."""
+    misses = 0
+    while misses < 3:
+        misses = 0 if hen_up() else misses + 1
+        time.sleep(10)
+
+
 def watcher_loop():
     global watcher_status
-    log("Auto-deploy watcher started")
+    log("Auto-setup watcher started")
     set_autodeploy(True)
 
     while True:
         if not autodeploy_enabled():
-            watcher_status = {"state": "disabled", "detail": "Auto-deploy is off"}
+            watcher_status = {"state": "disabled", "detail": "Auto-setup is off"}
             time.sleep(5)
             continue
 
         if FLAG_FILE.exists():
-            watcher_status = {
-                "state": "done",
-                "detail": "Payloads deployed this session",
-            }
-            # Wait for PS5 to go offline (reboot/shutdown), then reset
-            while port_open(PS5_IP, 5055, 1):
-                time.sleep(10)
-            if FLAG_FILE.exists():
-                FLAG_FILE.unlink()
-            log("PS5 went offline — ready for next jailbreak")
+            watcher_status = {"state": "done", "detail": "Setup has run since the last jailbreak"}
+            wait_for_hen_offline()
+            FLAG_FILE.unlink(missing_ok=True)
+            log("PS5 went offline - ready for next jailbreak")
 
-        watcher_status = {"state": "watching", "detail": "Waiting for HEN (port 5055)..."}
-
-        # Poll for HEN
-        while not port_open(PS5_IP, 5055, 1):
-            if not autodeploy_enabled():
-                break
+        watcher_status = {"state": "watching", "detail": "Waiting for the next jailbreak"}
+        while autodeploy_enabled() and not hen_up() and not FLAG_FILE.exists():
             time.sleep(5)
-
-        if not autodeploy_enabled():
+        if not autodeploy_enabled() or FLAG_FILE.exists():
             continue
 
-        # HEN is up — stabilize
-        log("HEN detected on port 5055 — waiting 10s to stabilize...")
-        watcher_status = {"state": "stabilizing", "detail": "HEN detected, stabilizing..."}
+        log("HEN detected - waiting 10s to stabilize...")
+        watcher_status = {"state": "stabilizing", "detail": "HEN detected, letting it settle"}
         time.sleep(10)
-
-        if not port_open(PS5_IP, 5055, 1):
+        if not hen_up():
             log("HEN went away during stabilization")
             continue
 
-        # Deploy elfldr payloads (Payload Manager, ShadowMountPlus, Prism5)
-        watcher_status = {"state": "deploying", "detail": "Sending payloads..."}
-        if not deploy_all():
-            continue
-
-        if RUN_APPS_AFTER_AUTODEPLOY and DEPLOY_APPS_SCRIPT.exists():
-            time.sleep(APPS_DELAY)
-            watcher_status = {"state": "deploying", "detail": "Starting FTP and deploying apps..."}
-            deploy_apps_worker()
-        elif RUN_APPS_AFTER_AUTODEPLOY:
-            log(f"App deployer not installed at {DEPLOY_APPS_SCRIPT} — skipping app deploy")
+        watcher_status = {"state": "deploying", "detail": "Setting up the PS5"}
+        run_app_job("Setup", setup_job)
+        if not FLAG_FILE.exists():
+            time.sleep(30)
 
 
 def get_terminal(lines=80):
@@ -895,7 +906,7 @@ def list_payloads():
     return payloads
 
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -905,908 +916,353 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <title>PS5 Kraken</title>
 <style>
 :root {
-  --bg: #07090c; --card: rgba(138,155,181,0.06); --card-solid: #0d1016;
-  --rim: rgba(255,255,255,0.09); --border: rgba(138,155,181,0.12);
-  --text: #ededed; --dim: #8a9bb5; --accent: #1fa8e0;
-  --green: #40b268; --red: #e15343; --yellow: #ffcd3c; --blue: #32a0ee;
-  --glow: rgba(31,168,224,0.15); --pill: #f4f6f9;
+  --bg: #07090c; --card: #0d1117; --border: #1f2833; --text: #ededed; --dim: #93a4bd;
+  --accent: #1fa8e0; --green: #4cc777; --red: #f0705f; --yellow: #ffcd3c;
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
-body {
-  font-family: -apple-system, system-ui, 'Segoe UI', sans-serif;
-  background: var(--bg); color: var(--text);
-  padding: 16px 16px 38vh; max-width: 720px; margin: 0 auto;
-  -webkit-user-select: none; user-select: none;
-  min-height: 100vh;
-}
-header {
-  text-align: center; padding: 8px 0 20px;
-}
-header h1 {
-  font-size: 22px; font-weight: 700; letter-spacing: -0.3px;
-}
-header h1 span { color: var(--accent); }
-header .sub { font-size: 11px; color: var(--dim); margin-top: 2px; letter-spacing: 0.5px; }
-
-.glass {
-  background: var(--card);
-  border: 1px solid var(--rim);
-  border-radius: 14px; padding: 16px; margin-bottom: 14px;
-  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-  position: relative;
-}
-.glass::before {
-  content: ''; position: absolute; inset: 0; border-radius: 14px;
-  background: linear-gradient(135deg, rgba(255,255,255,0.03) 0%, transparent 50%);
-  pointer-events: none;
-}
-.glass h2 {
-  font-size: 11px; color: var(--dim); text-transform: uppercase;
-  letter-spacing: 1.2px; font-weight: 600; margin-bottom: 12px;
-}
-
-.row { display: flex; justify-content: space-between; align-items: center; }
-.row + .row { margin-top: 6px; }
-
-.port-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
-.port-name { font-size: 13px; color: var(--dim); min-width: 100px; }
-.dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-.dot.on { background: var(--green); box-shadow: 0 0 8px rgba(64,178,104,0.5); }
-.dot.off { background: #2a3643; }
-
-.badge {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 4px 12px; border-radius: 20px;
-  font-size: 11px; font-weight: 600; text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-.badge-jailbroken { background: rgba(64,178,104,0.12); color: var(--green); }
-.badge-exploited { background: rgba(255,205,60,0.12); color: var(--yellow); }
-.badge-offline { background: rgba(225,83,67,0.1); color: var(--red); }
-.badge-watching { background: rgba(31,168,224,0.12); color: var(--accent); }
-.badge-deploying { background: rgba(50,160,238,0.15); color: var(--blue); }
-.badge-done { background: rgba(64,178,104,0.12); color: var(--green); }
-.badge-disabled { background: rgba(138,155,181,0.08); color: #5a6a80; }
-.badge-stabilizing { background: rgba(255,205,60,0.12); color: var(--yellow); }
-.badge-idle { background: rgba(138,155,181,0.08); color: var(--dim); }
-
-.pill {
-  display: inline-flex; align-items: center; justify-content: center;
-  padding: 7px 18px; border-radius: 24px; font-size: 13px;
-  font-weight: 600; cursor: pointer; border: none;
-  transition: all 0.2s ease; white-space: nowrap;
-}
-.pill:active { transform: scale(0.97); }
-.pill-accent {
-  background: var(--accent); color: #07090c;
-  box-shadow: 0 2px 12px rgba(31,168,224,0.3);
-}
-.pill-accent:active { background: #1890c5; }
-.pill-accent:disabled { opacity: 0.5; cursor: default; transform: none; }
-.pill-ghost {
-  background: transparent; color: var(--dim);
-  border: 1px solid var(--border); padding: 6px 16px;
-}
-.pill-ghost.active { border-color: var(--green); color: var(--green); }
-.pill-blue {
-  background: rgba(31,168,224,0.12); color: var(--accent);
-  border: 1px solid rgba(31,168,224,0.25);
-}
-.pill-blue:active { background: rgba(31,168,224,0.2); }
-.pill-blue:disabled { opacity: 0.5; cursor: default; transform: none; }
-
-.deploy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
-@media (max-width: 400px) { .deploy-grid { grid-template-columns: 1fr; } }
-.deploy-card {
-  background: rgba(138,155,181,0.04); border: 1px solid var(--border);
-  border-radius: 10px; padding: 12px; cursor: pointer;
-  transition: border-color 0.2s, background 0.2s;
-}
-.deploy-card:active { border-color: var(--accent); background: rgba(31,168,224,0.06); }
-.deploy-card h3 { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
-.deploy-card p { font-size: 11px; color: var(--dim); line-height: 1.4; }
-.deploy-card .ic { font-size: 18px; margin-bottom: 6px; display: block; }
-.deploy-card[disabled] { opacity: 0.5; cursor: default; }
-
-.payload-btn {
-  width: 100%; padding: 9px 12px; border: 1px solid var(--border);
-  border-radius: 8px; background: transparent; color: var(--text);
-  font-size: 13px; cursor: pointer; margin-top: 6px;
-  display: flex; justify-content: space-between; align-items: center;
-  transition: border-color 0.2s;
-}
-.payload-btn:active { border-color: var(--accent); background: rgba(31,168,224,0.06); }
-.payload-btn .sz { color: var(--dim); font-size: 11px; }
-
-#terminal-wrap {
-  position: fixed; bottom: 0; left: 0; right: 0; z-index: 100;
-  background: var(--card-solid); border-top: 1px solid var(--rim);
-  border-radius: 16px 16px 0 0;
-  box-shadow: 0 -4px 24px rgba(0,0,0,0.6);
-  transition: height 0.3s ease;
-}
-#terminal-wrap.minimized { height: 40px; overflow: hidden; }
-#terminal-wrap.minimized .term-box { display: none; }
-.term-bar {
-  display: flex; justify-content: space-between; align-items: center;
-  padding: 10px 16px 6px; cursor: pointer;
-}
-.term-bar h2 {
-  font-size: 11px; color: var(--dim); text-transform: uppercase;
-  letter-spacing: 1.2px; font-weight: 600; margin: 0;
-}
-.term-bar .pills { display: flex; gap: 6px; }
-.term-box {
-  background: #04060a; padding: 8px 12px;
-  font-family: 'SF Mono', 'Menlo', 'Cascadia Code', 'Courier New', monospace;
-  font-size: 10px; line-height: 1.5;
-  color: #8a9bb5; height: 26vh; overflow-y: auto;
-  white-space: pre-wrap; word-break: break-all;
-}
-.term-box .t-log { color: #8a9bb5; }
-.term-box .t-ok { color: var(--green); }
-.term-box .t-err { color: var(--red); }
-.term-box .t-warn { color: var(--yellow); }
-.term-box .t-send { color: var(--blue); }
-.term-box .t-hen { color: #a29bfe; }
-
-.detail-text { font-size: 12px; color: var(--dim); margin-top: 6px; }
-
-@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
-.watching-glow { animation: pulse 2s ease-in-out infinite; }
-
-.toast {
-  position: fixed; bottom: 60px; left: 50%; transform: translateX(-50%);
-  background: var(--card-solid); border: 1px solid var(--rim);
-  padding: 10px 20px; border-radius: 24px; font-size: 12px;
-  color: var(--text); opacity: 0; transition: opacity 0.3s;
-  z-index: 200; backdrop-filter: blur(12px);
-  box-shadow: 0 4px 16px rgba(0,0,0,0.4);
-}
-.toast.show { opacity: 1; }
-
-.collapse-toggle {
-  font-size: 11px; color: var(--dim); cursor: pointer;
-  background: none; border: none; padding: 4px 0; margin-top: 0;
-  letter-spacing: 0.3px;
-}
-.collapse-toggle:hover { color: var(--accent); }
-.collapse-body { display: none; margin-top: 8px; }
-.collapse-body.open { display: block; }
-
-@media (min-width: 600px) {
-  body { padding: 24px 24px 36vh; }
-  .glass { padding: 18px; }
-  .deploy-grid { grid-template-columns: 1fr 1fr; }
-}
+body { font: 15px/1.45 -apple-system, system-ui, 'Segoe UI', sans-serif; background: var(--bg);
+  color: var(--text); padding: 16px; max-width: 760px; margin: 0 auto; }
+header { display: flex; justify-content: space-between; align-items: center; padding: 4px 2px 16px; }
+h1 { font-size: 21px; letter-spacing: -0.3px; }
+h1 span { color: var(--accent); }
+h2 { font-size: 17px; }
+h3 { font-size: 13px; color: var(--dim); font-weight: 600; margin: 18px 0 4px; }
+section, details.card { background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+  padding: 16px; margin-bottom: 14px; }
+.head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.dim { color: var(--dim); font-size: 13px; }
+.badge { padding: 4px 12px; border-radius: 20px; font-size: 13px; font-weight: 600; background: #1a222d; color: var(--dim); }
+.badge.ready { background: #11301d; color: var(--green); }
+.badge.exploited { background: #332a0e; color: var(--yellow); }
+.badge.offline { background: #351813; color: var(--red); }
+button { font: inherit; font-size: 14px; font-weight: 600; min-height: 40px; padding: 8px 16px; border-radius: 10px;
+  border: 1px solid var(--border); background: #151c26; color: var(--text); cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #04121a; }
+button.on { border-color: var(--accent); color: var(--accent); }
+button.quiet { background: none; color: var(--dim); }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#headline { font-size: 19px; margin-bottom: 4px; }
+#next { margin: 0 0 14px 20px; }
+#next:empty { display: none; }
+.services { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 14px; }
+.services span::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #3a4655; margin-right: 6px; }
+.services span.up::before { background: var(--green); }
+.item { display: flex; align-items: center; gap: 12px; padding: 9px 0; border-top: 1px solid var(--border); }
+.item .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.item input { width: 20px; height: 20px; accent-color: var(--accent); }
+.ok { color: var(--green); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.err { color: var(--red); }
+.job { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #131a24; font-size: 14px; overflow-wrap: anywhere; }
+.job:empty { display: none; }
+.job.failed { color: var(--red); }
+.job.done { color: var(--green); }
+.btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+input[type=text], input[type=url] { width: 100%; min-height: 42px; padding: 9px 12px; margin-top: 8px; font: inherit;
+  border: 1px solid var(--border); border-radius: 10px; background: #080b10; color: var(--text); }
+summary { cursor: pointer; font-weight: 600; min-height: 28px; }
+pre { background: #04060a; border-radius: 8px; padding: 10px; margin-top: 6px; font-size: 12px; line-height: 1.5;
+  color: var(--dim); max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); max-width: 90vw; background: #1a222d;
+  border: 1px solid var(--border); padding: 10px 18px; border-radius: 12px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+#toast.show { opacity: 1; }
 </style>
 </head>
 <body>
+<header><h1><span>PS5</span> Kraken</h1><span id="badge" class="badge">Checking</span></header>
 
-<header>
-  <h1><span>PS5</span> Kraken</h1>
-  <div class="sub">JAILBREAK DASHBOARD</div>
-</header>
-
-<!-- PS5 Status -->
-<div class="glass" id="ps5-card">
-  <div class="row">
-    <h2>PS5 Status</h2>
-    <span id="ps5-state" class="badge badge-offline">offline</span>
+<section>
+  <h2 id="headline">Checking the PS5...</h2>
+  <ol id="next" class="dim"></ol>
+  <div class="btns" style="margin-top:0">
+    <button class="primary" id="setup">Set up now</button>
+    <button id="auto" aria-pressed="false">Auto-setup</button>
   </div>
-  <div style="font-size:12px;color:var(--dim);margin-bottom:8px" id="ps5-ip"></div>
-  <div id="ports"></div>
-</div>
+  <p class="dim" style="margin-top:8px">Setup starts the background tools and installs any app that is missing.</p>
+  <div class="job" id="setup-job" role="status"></div>
+  <div class="services dim" id="services"></div>
+</section>
 
-<!-- Deploy -->
-<div class="glass">
-  <div class="row">
-    <h2>Deploy</h2>
-    <div style="display:flex;align-items:center;gap:8px">
-      <span class="badge badge-idle" id="ad-badge">idle</span>
-      <button class="pill pill-ghost" id="ad-toggle" onclick="toggleAD()">AUTO</button>
+<section>
+  <div class="head"><h2>Emulators and stores</h2><span class="dim" id="apps-note"></span></div>
+  <div id="apps"></div>
+  <div class="job" id="app-job" role="status"></div>
+</section>
+
+<section>
+  <div class="head"><h2>Games</h2><button class="primary" id="sync">Find new games on NAS</button></div>
+  <div class="job" id="xfer-job" role="status"></div>
+  <div id="sync-out"></div>
+  <details style="margin-top:14px">
+    <summary>Browse or add games one at a time</summary>
+    <div class="btns" id="platforms"></div>
+    <p class="dim" id="folder" style="margin-top:8px"></p>
+    <div class="btns">
+      <button id="b-ps5">On the PS5</button><button id="b-nas">On the NAS</button><button id="b-local">On this server</button>
     </div>
-  </div>
-  <div id="ad-detail" class="detail-text"></div>
+    <div id="files" style="margin-top:10px"></div>
+    <h3>From a link</h3>
+    <input type="url" id="url" placeholder="https://..." aria-label="Download link">
+    <input type="text" id="fname" placeholder="File name" aria-label="File name">
+    <div class="btns"><button id="b-url">Download to PS5</button></div>
+  </details>
+</section>
 
-  <div class="deploy-grid">
-    <div class="deploy-card" onclick="deployAll()" id="deploy-btn">
-      <span class="ic">&#9889;</span>
-      <h3>Send Payloads</h3>
-      <p>Push kstuff chain to elfldr</p>
-    </div>
-    <div class="deploy-card" onclick="deployApps()" id="apps-btn">
-      <span class="ic">&#128230;</span>
-      <h3>Install Apps</h3>
-      <p>Playden 0.14 + SMP + stores + HEN</p>
-    </div>
-  </div>
-  <div id="apps-status" class="detail-text"></div>
-</div>
+<details class="card">
+  <summary>BIOS and firmware</summary>
+  <p class="dim" style="margin-top:6px">Needed once per emulator. Files stay on the PS5 after a reboot.</p>
+  <div id="bios" style="margin-top:10px"></div>
+  <div class="job" id="fw-job" role="status"></div>
+</details>
 
-<!-- Homebrew Apps (NAS -> PS5) -->
-<div class="glass">
-  <div class="row">
-    <h2>Homebrew Apps</h2>
-    <span class="badge badge-idle" id="ha-badge">idle</span>
-  </div>
-  <div class="deploy-grid" id="ha-apps"></div>
-  <div style="margin-top:12px">
-    <div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:1px;font-weight:600;margin-bottom:6px">BIOS Files (NAS &rarr; PS5)</div>
-    <div id="ha-bios"></div>
-  </div>
-  <div id="ha-status" class="detail-text" style="margin-top:8px"></div>
-  <div id="ha-progress" style="font-size:12px;color:var(--accent);margin-top:4px"></div>
-</div>
-
-<!-- Firmware -->
-<div class="glass">
-  <div class="row">
-    <h2>Firmware &amp; BIOS</h2>
-    <span class="badge badge-idle" id="fw-badge">idle</span>
-  </div>
-  <div class="deploy-grid">
-    <div class="deploy-card" onclick="uploadFW('ps3fw')" id="ps3fw-btn">
-      <span class="ic">&#127918;</span>
-      <h3>PS3 Firmware</h3>
-      <p>Upload PS3UPDAT.PUP v4.93 to PS5SX3</p>
-    </div>
-    <div class="deploy-card" onclick="uploadFW('ps2bios')" id="ps2bios-btn">
-      <span class="ic">&#128190;</span>
-      <h3>PS2 BIOS</h3>
-      <p>Upload OpenPS2BIOS 0.8 to PCSX2</p>
-    </div>
-  </div>
-  <div id="fw-status" class="detail-text"></div>
-</div>
-
-<!-- Game Files -->
-<div class="glass">
-  <div class="row">
-    <h2>Game Files</h2>
-    <span class="badge badge-idle" id="gf-badge">idle</span>
-  </div>
-  <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
-    <button class="pill pill-ghost active" id="gf-ps2" onclick="setGameDir('ps2')">PS2</button>
-    <button class="pill pill-ghost" id="gf-ps3" onclick="setGameDir('ps3')">PS3</button>
-    <button class="pill pill-ghost" id="gf-ps4" onclick="setGameDir('ps4')">PS4</button>
-    <button class="pill pill-ghost" id="gf-ps5" onclick="setGameDir('ps5')">PS5</button>
-    <button class="pill pill-ghost" id="gf-wii" onclick="setGameDir('wii')">Wii/GC</button>
-    <button class="pill pill-ghost" id="gf-wiiu" onclick="setGameDir('wiiu')">Wii U</button>
-    <button class="pill pill-ghost" id="gf-switch" onclick="setGameDir('switch')">Switch</button>
-  </div>
-  <div id="gf-dirinfo" style="font-size:11px;color:var(--dim);margin-bottom:8px"></div>
-  <input type="text" id="gf-url" placeholder="Paste download URL..." style="
-    width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:8px;
-    background:rgba(138,155,181,0.04);color:var(--text);font-size:13px;
-    margin-bottom:8px;outline:none;box-sizing:border-box;
-  " />
-  <input type="text" id="gf-name" placeholder="Filename (auto-detected from URL)" style="
-    width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:8px;
-    background:rgba(138,155,181,0.04);color:var(--text);font-size:13px;
-    margin-bottom:10px;outline:none;box-sizing:border-box;
-  " />
-  <div style="display:flex;gap:8px;flex-wrap:wrap">
-    <button class="pill pill-accent" id="gf-upload-btn" onclick="gameUpload()">Upload to PS5</button>
-    <button class="pill pill-blue" onclick="gameListFiles()">Browse PS5</button>
-    <button class="pill pill-ghost" onclick="gameListLocal()">Local files</button>
-    <button class="pill pill-ghost" onclick="nasBrowse()" id="nas-btn">NAS</button>
-    <button class="pill pill-blue" onclick="syncCheck()" id="sync-btn">Sync Check</button>
-  </div>
-  <div id="gf-status" class="detail-text" style="margin-top:8px"></div>
-  <div id="gf-progress" style="font-size:12px;color:var(--accent);margin-top:4px"></div>
-  <div id="gf-files" style="margin-top:8px"></div>
-  <div id="sync-results" style="margin-top:8px"></div>
-</div>
-
-<!-- Payloads -->
-<div class="glass">
-  <div class="row">
-    <h2>Payloads</h2>
-    <button class="collapse-toggle" id="pl-toggle" onclick="togglePayloads()">Show all</button>
-  </div>
-  <div class="collapse-body" id="payloads"></div>
-</div>
-
-<!-- Log -->
-<div class="glass">
-  <div class="row">
-    <h2>Log</h2>
-    <button class="collapse-toggle" id="log-toggle" onclick="toggleLog()">Show</button>
-  </div>
-  <div class="collapse-body" id="log-body">
-    <div id="log" style="
-      background: rgba(4,6,10,0.6); border: 1px solid var(--border);
-      border-radius: 8px; padding: 10px;
-      font-family: 'SF Mono', monospace; font-size: 11px;
-      color: var(--dim); max-height: 150px; overflow-y: auto;
-      white-space: pre-wrap; word-break: break-all;
-    "></div>
-  </div>
-</div>
-
-<!-- Terminal -->
-<div id="terminal-wrap">
-  <div class="term-bar" onclick="toggleMinimize()">
-    <h2>Terminal</h2>
-    <div class="pills" onclick="event.stopPropagation()">
-      <button class="pill pill-ghost active" id="term-toggle" onclick="toggleTerm()" style="font-size:11px;padding:4px 12px">LIVE</button>
-      <button class="pill pill-ghost" id="min-toggle" onclick="toggleMinimize()" style="font-size:11px;padding:4px 10px">&#9660;</button>
-    </div>
-  </div>
-  <div class="term-box" id="terminal"></div>
-</div>
-
-<div class="toast" id="toast"></div>
+<details class="card" id="advanced">
+  <summary>Advanced: payloads and logs</summary>
+  <h3>Jailbreak log</h3><pre id="log-host"></pre>
+  <h3>Dashboard log</h3><pre id="log-dash"></pre>
+  <h3>Send a single payload</h3>
+  <p class="dim">For troubleshooting. Setup already sends the ones you need.</p>
+  <div id="payloads"></div>
+</details>
+<div id="toast" role="alert"></div>
 
 <script>
-let refreshing = false;
+const $ = id => document.getElementById(id);
+const PLATFORMS = {
+  ps2: ['PS2', '/data/PCSX2/games'], ps3: ['PS3', '/data/homebrew/PPSA99303/rpcs3/games'],
+  ps4: ['PS4', '/data/nexHEN/pkgs'], ps5: ['PS5', '/data/homebrew'], wii: ['Wii / GameCube', '/data/porpoise/games'],
+  wiiu: ['Wii U', '/data/cemu/games'], 'switch': ['Switch', '/data/eden/roms'],
+};
+let st = null, installed = null, catalog = null, platform = 'ps2', syncing = false, missing = [], wasBusy = false;
 
-function toast(msg, ms) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), ms || 2500);
+function el(tag, props, ...kids) {
+  const n = Object.assign(document.createElement(tag), props || {});
+  n.append(...kids.filter(k => k != null));
+  return n;
+}
+function button(text, onclick, cls) { return el('button', {textContent: text, onclick, className: cls || ''}); }
+function row(title, desc, ...right) {
+  return el('div', {className: 'item'}, el('div', {className: 'grow'}, el('div', {textContent: title}),
+    desc ? el('div', {className: 'dim', textContent: desc}) : null), ...right);
+}
+let toastTimer;
+function toast(msg) {
+  $('toast').textContent = msg; $('toast').classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').classList.remove('show'), 4000);
+}
+const get = path => fetch(path).then(r => r.json());
+async function post(path, body) {
+  let r;
+  try { r = await fetch(path, {method: 'POST', body: JSON.stringify(body || {})}).then(r => r.json()); }
+  catch (e) { r = {ok: false, error: 'The dashboard server is not answering.'}; }
+  if (!r.ok) toast(r.error);
+  refresh();
+  return r.ok;
+}
+function size(b) {
+  return b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(0) + ' MB' : Math.ceil(b / 1024) + ' KB';
+}
+function showJob(id, job) {
+  $(id).className = 'job ' + job.state;
+  $(id).textContent = job.state === 'idle' ? '' : [job.detail, job.progress].filter(Boolean).join(' - ');
 }
 
+function render() {
+  const ready = st.state === 'ready', busy = st.app_job.state === 'running';
+  $('badge').className = 'badge ' + st.state;
+  $('badge').textContent = {ready: 'Ready', exploited: 'HEN not loaded', offline: 'Not jailbroken'}[st.state];
+  $('headline').textContent = ready ? (busy ? 'Working on your PS5' : st.hen + ' is running')
+    : st.state === 'exploited' ? 'Almost there: load HEN' : 'The PS5 is off or not jailbroken';
+  const steps = ready ? [] : ["Open User's Guide on the PS5", 'Press Jailbreak and wait', 'Press Load HEN',
+    'Go back to the Home screen' + (st.auto ? '. Setup then starts by itself' : ', then press Set up now')];
+  $('next').start = st.state === 'exploited' ? 3 : 1;
+  $('next').replaceChildren(...steps.slice(st.state === 'exploited' ? 2 : 0).map(t => el('li', {textContent: t})));
+  $('setup').disabled = !ready || busy;
+  $('auto').textContent = 'Auto-setup: ' + (st.auto ? 'on' : 'off');
+  $('auto').className = st.auto ? 'on' : '';
+  $('auto').setAttribute('aria-pressed', st.auto);
+  $('services').replaceChildren(...Object.entries(st.services).map(([k, v]) =>
+    el('span', {className: v ? 'up' : '', textContent: k + (v ? ' on' : ' off')})));
+  const setup = /^(Setup|Everything is set up)/.test(st.app_job.detail) || st.watcher.state === 'deploying';
+  const settling = {state: 'running', detail: st.watcher.detail, progress: ''};
+  showJob('setup-job', st.watcher.state === 'stabilizing' ? settling : setup ? st.app_job : {state: 'idle'});
+  const bios = / BIOS \(/.test(st.app_job.detail);
+  showJob('app-job', setup || bios ? {state: 'idle'} : st.app_job);
+  showJob('xfer-job', st.xfer_job);
+  showJob('fw-job', bios && st.fw_job.state !== 'running' ? st.app_job : st.fw_job);
+  $('sync').disabled = !st.services.FTP || syncing || st.xfer_job.state === 'running';
+  $('b-url').disabled = $('b-ps5').disabled = !st.services.FTP;
+  $('bios').querySelectorAll('button').forEach(b => b.disabled = !st.services.FTP || busy);
+  renderApps(ready, busy);
+}
+
+function renderApps(ready, busy) {
+  if (!catalog) return;
+  $('apps-note').textContent = !ready ? 'Jailbreak the PS5 to install' : !st.services.FTP ? 'FTP is off. Set up now will start it' : !installed ? 'Checking what is installed...' : '';
+  const key = JSON.stringify([ready, busy, installed]);
+  if ($('apps').dataset.key === key) return;
+  $('apps').dataset.key = key;
+  const out = [];
+  for (const group of [...new Set(catalog.apps.map(a => a.group))]) {
+    out.push(el('h3', {textContent: group}));
+    for (const a of catalog.apps.filter(a => a.group === group)) {
+      const has = installed && installed[a.key];
+      const b = button(a.manual ? 'Run' : has ? 'Reinstall' : 'Install', () => {
+        if ((has || a.manual) && !confirm((a.manual ? 'Run ' : 'Reinstall ') + a.name + '?')) return;
+        post('/api/apps/deploy', {app: a.key});
+      }, has || a.manual ? 'quiet' : '');
+      b.disabled = !ready || busy;
+      b.setAttribute('aria-label', b.textContent + ' ' + a.name);
+      out.push(row(a.name, a.desc, has ? el('span', {className: 'ok', textContent: 'Installed'}) : null, b));
+    }
+  }
+  $('apps').replaceChildren(...out);
+}
+
+let checking = false;
+async function checkInstalled() {
+  if (checking) return;
+  checking = true;
+  try { const r = await get('/api/apps/installed'); installed = r.ok ? r.installed : null; } catch (e) {}
+  checking = false;
+}
+
+let refreshing = false;
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const [st, ad, lg] = await Promise.all([
-      fetch('/api/status').then(r => r.json()),
-      fetch('/api/autodeploy').then(r => r.json()),
-      fetch('/api/log').then(r => r.json()),
-    ]);
-
-    const badge = document.getElementById('ps5-state');
-    badge.textContent = st.state;
-    badge.className = 'badge badge-' + st.state;
-    document.getElementById('ps5-ip').textContent = st.ip;
-
-    const pd = document.getElementById('ports');
-    const names = {'9021_elfldr':'elfldr :9021','5055_hen':'HEN :5055','9048_health':'Health :9048','8787_prism5':'Prism5 :8787'};
-    pd.innerHTML = Object.entries(st.ports).map(([k,v]) =>
-      `<div class="port-row"><span class="port-name">${names[k]||k}</span><span class="dot ${v?'on':'off'}"></span></div>`
-    ).join('');
-
-    const adBtn = document.getElementById('ad-toggle');
-    adBtn.textContent = ad.enabled ? 'AUTO ON' : 'AUTO';
-    adBtn.className = 'pill pill-ghost' + (ad.enabled ? ' active' : '');
-
-    const adBadge = document.getElementById('ad-badge');
-    adBadge.textContent = ad.watcher.state;
-    adBadge.className = 'badge badge-' + ad.watcher.state;
-    if (ad.watcher.state === 'watching') adBadge.classList.add('watching-glow');
-    document.getElementById('ad-detail').textContent = ad.watcher.detail || '';
-
-    const logBox = document.getElementById('log');
-    logBox.textContent = lg.lines.join('\\n');
-    logBox.scrollTop = logBox.scrollHeight;
-  } catch(e) {}
+    st = await get('/api/status');
+    const busy = st.app_job.state === 'running';
+    if (st.state !== 'ready' || !st.services.FTP) installed = null;
+    else if (!installed || (wasBusy && !busy)) checkInstalled();
+    wasBusy = busy;
+    render();
+  } catch (e) {
+    $('badge').className = 'badge offline'; $('badge').textContent = 'No connection';
+    $('headline').textContent = 'The dashboard server is not answering';
+    $('next').replaceChildren();
+  }
   refreshing = false;
 }
 
-async function loadPayloads() {
-  const data = await fetch('/api/payloads').then(r => r.json());
-  document.getElementById('payloads').innerHTML = data.map(p =>
-    `<button class="payload-btn" onclick="sendOne('${p.path}')">
-      <span>${p.name}</span><span class="sz">${p.size_human}</span>
-    </button>`
-  ).join('');
-}
-
-async function sendOne(path) {
-  toast('Sending...');
-  const r = await fetch('/api/send', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({path})
-  }).then(r => r.json());
-  toast(r.ok ? 'Sent!' : 'Failed: ' + r.error, 3000);
-  refresh();
-}
-
-let gameDir = 'ps2';
-const gameDirPaths = {ps2: '/data/PCSX2/games', ps3: '/data/homebrew/PPSA99303/rpcs3/games', ps4: '/data/homebrew', ps5: '/data/homebrew', wii: '/data/porpoise/games', wiiu: '/data/cemu/games', 'switch': '/data/eden/roms'};
-const gameDirLabels = {ps2: 'PS2 ISOs → /data/PCSX2/games/', ps3: 'PS3 games → rpcs3/games/', ps4: 'PS4 FPKGs → /data/homebrew/', ps5: 'PS5 FPKGs → /data/homebrew/', wii: 'Wii/GC ISOs → /data/porpoise/games/', wiiu: 'Wii U games → /data/cemu/games/', 'switch': 'Switch ROMs → /data/eden/roms/'};
-
-function setGameDir(d) {
-  gameDir = d;
-  ['ps2','ps3','ps4','ps5','wii','wiiu','switch'].forEach(k => {
-    const btn = document.getElementById('gf-'+k);
-    btn.className = 'pill pill-ghost' + (k===d ? ' active' : '');
-  });
-  document.getElementById('gf-dirinfo').textContent = gameDirLabels[d];
-  document.getElementById('gf-files').innerHTML = '';
-}
-setGameDir('ps2');
-
-function filenameFromUrl(url) {
-  try {
-    const u = new URL(url);
-    const parts = u.pathname.split('/').filter(Boolean);
-    return parts.length ? decodeURIComponent(parts[parts.length-1]) : '';
-  } catch(e) { return ''; }
-}
-
-document.getElementById('gf-url').addEventListener('input', function() {
-  const nameInput = document.getElementById('gf-name');
-  if (!nameInput.dataset.manual) {
-    nameInput.value = filenameFromUrl(this.value);
+async function runSync() {
+  syncing = true; $('sync').disabled = true;
+  $('sync-out').replaceChildren(el('p', {className: 'dim', textContent: 'Comparing the NAS with the PS5...'}));
+  if (!await post('/api/sync/check')) { syncing = false; $('sync-out').replaceChildren(); return; }
+  let s;
+  do { await new Promise(r => setTimeout(r, 1000)); try { s = await get('/api/sync/status'); } catch (e) {} }
+  while (!s || s.state === 'running');
+  syncing = false;
+  const out = [];
+  missing = [];
+  if (s.state === 'failed') out.push(el('p', {className: 'err', textContent: s.detail}));
+  for (const p of s.results) {
+    if (p.error) out.push(el('p', {className: 'err', textContent: p.platform + ': ' + p.error}));
+    if (!p.missing.length) continue;
+    out.push(el('h3', {textContent: p.platform}));
+    for (const f of p.missing) {
+      const box = el('input', {type: 'checkbox', checked: true});
+      missing.push([box, f]);
+      out.push(el('label', {className: 'item'}, box, el('span', {className: 'grow', textContent: f.name}),
+        el('span', {className: 'dim', textContent: f.is_dir ? 'Folder' : size(f.size)})));
+    }
   }
-});
-document.getElementById('gf-name').addEventListener('input', function() {
-  this.dataset.manual = this.value ? '1' : '';
-});
-
-async function gameUpload() {
-  const url = document.getElementById('gf-url').value.trim();
-  const name = document.getElementById('gf-name').value.trim();
-  if (!url) { toast('Enter a download URL', 2000); return; }
-  if (!name) { toast('Enter a filename', 2000); return; }
-  const btn = document.getElementById('gf-upload-btn');
-  btn.textContent = 'Uploading...'; btn.disabled = true;
-  toast('Downloading & uploading to PS5...');
-  try {
-    const r = await fetch('/api/games/upload', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({url, dir: gameDir, filename: name})
-    }).then(r => r.json());
-    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.textContent='Upload to PS5'; btn.disabled=false; return; }
-    const poll = setInterval(async () => {
-      try {
-        const s = await fetch('/api/games/upload/status').then(r => r.json());
-        document.getElementById('gf-status').textContent = s.detail || '';
-        document.getElementById('gf-progress').textContent = s.progress || '';
-        const badge = document.getElementById('gf-badge');
-        badge.textContent = s.state; badge.className = 'badge badge-' + (s.state === 'running' ? 'deploying' : s.state);
-        if (s.state === 'done') {
-          clearInterval(poll); toast('File uploaded!', 4000);
-          btn.textContent='Upload to PS5'; btn.disabled=false;
-          document.getElementById('gf-url').value = '';
-          document.getElementById('gf-name').value = '';
-          document.getElementById('gf-name').dataset.manual = '';
-        } else if (s.state === 'failed') {
-          clearInterval(poll); toast('Failed: '+s.detail, 4000);
-          btn.textContent='Upload to PS5'; btn.disabled=false;
-        }
-      } catch(e) {}
-    }, 1500);
-  } catch(e) { toast('Error: '+e, 3000); btn.textContent='Upload to PS5'; btn.disabled=false; }
+  if (missing.length) out.push(el('div', {className: 'btns'},
+    button('All', () => missing.forEach(m => m[0].checked = true), 'quiet'),
+    button('None', () => missing.forEach(m => m[0].checked = false), 'quiet'),
+    button('Copy selected to PS5', async () => {
+      const items = missing.filter(m => m[0].checked).map(m => m[1]);
+      if (!items.length) return toast('Select at least one game.');
+      await post('/api/sync/all', {items});
+    }, 'primary')));
+  else if (s.state === 'done' && !s.results.some(r => r.error)) out.push(el('p', {className: 'ok', textContent: 'Every NAS game is on the PS5.'}));
+  $('sync-out').replaceChildren(...out);
+  render();
 }
 
-function formatSize(bytes) {
-  if (bytes >= 1073741824) return (bytes/1073741824).toFixed(1)+' GB';
-  if (bytes >= 1048576) return (bytes/1048576).toFixed(1)+' MB';
-  if (bytes >= 1024) return (bytes/1024).toFixed(0)+' KB';
-  return bytes+' B';
+function setPlatform(p) {
+  platform = p;
+  $('platforms').replaceChildren(...Object.entries(PLATFORMS).map(([k, v]) => {
+    const b = button(v[0], () => setPlatform(k), k === p ? 'on' : '');
+    b.setAttribute('aria-pressed', k === p);
+    return b;
+  }));
+  $('folder').textContent = 'Goes to ' + PLATFORMS[p][1] + (p === 'ps5' ? ' (.pkg files go to /data/nexHEN/pkgs)' : '')
+    + (p === 'ps4' ? '. Install them from the nexHEN Package Installer' : '');
+  $('files').replaceChildren();
 }
-
-async function gameListFiles() {
-  const box = document.getElementById('gf-files');
-  box.innerHTML = '<div style="font-size:12px;color:var(--dim)">Loading...</div>';
-  try {
-    const data = await fetch('/api/games/list?dir='+gameDir).then(r=>r.json());
-    if (!data.length) { box.innerHTML = '<div style="font-size:12px;color:var(--dim)">Directory empty or FTP not running</div>'; return; }
-    box.innerHTML = data.map(f =>
-      '<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);font-size:12px">' +
-      '<span style="color:'+(f.is_dir?'var(--accent)':'var(--text)')+'">'+
-      (f.is_dir?'&#128193; ':'')+ f.name.replace(/</g,'&lt;') +'</span>' +
-      '<span style="color:var(--dim)">'+(f.is_dir?'DIR':formatSize(f.size))+'</span></div>'
-    ).join('');
-  } catch(e) { box.innerHTML='<div style="font-size:12px;color:var(--red)">FTP error</div>'; }
+async function browse(path, onItem) {
+  $('files').replaceChildren(el('p', {className: 'dim', textContent: 'Loading...'}));
+  let r;
+  try { r = await get(path); } catch (e) { r = {error: 'The dashboard server is not answering.', items: []}; }
+  if (r.error) $('files').replaceChildren(el('p', {className: 'err', textContent: r.error}));
+  else if (!r.items.length) $('files').replaceChildren(el('p', {className: 'dim', textContent: 'Nothing here yet.'}));
+  else $('files').replaceChildren(...r.items.map(f => row(f.name, f.is_dir ? 'Folder' : size(f.size), ...onItem(f))));
 }
-
-async function gameListLocal() {
-  const box = document.getElementById('gf-files');
-  box.innerHTML = '<div style="font-size:12px;color:var(--dim)">Loading local files...</div>';
-  try {
-    const data = await fetch('/api/games/local').then(r=>r.json());
-    if (!data.length) { box.innerHTML = '<div style="font-size:12px;color:var(--dim)">No files in /opt/ps5-kraken/uploads/</div>'; return; }
-    box.innerHTML = data.map(f =>
-      '<button class="payload-btn" onclick="uploadLocal(\\'' + f.name.replace(/'/g,"\\\\'") + '\\')">' +
-      '<span>'+f.name.replace(/</g,'&lt;')+'</span><span class="sz">'+f.size_human+'</span></button>'
-    ).join('');
-  } catch(e) { box.innerHTML='<div style="font-size:12px;color:var(--red)">Error</div>'; }
-}
-
-async function uploadLocal(name) {
-  const btn = document.getElementById('gf-upload-btn');
-  btn.textContent = 'Uploading...'; btn.disabled = true;
-  toast('Uploading '+name+' to PS5...');
-  try {
-    const r = await fetch('/api/games/upload-local', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({filename: name, dir: gameDir})
-    }).then(r=>r.json());
-    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.textContent='Upload to PS5'; btn.disabled=false; return; }
-    const poll = setInterval(async () => {
-      try {
-        const s = await fetch('/api/games/upload/status').then(r=>r.json());
-        document.getElementById('gf-status').textContent = s.detail || '';
-        document.getElementById('gf-progress').textContent = s.progress || '';
-        if (s.state === 'done' || s.state === 'failed') {
-          clearInterval(poll); toast(s.state==='done'?'Uploaded!':'Failed', 3000);
-          btn.textContent='Upload to PS5'; btn.disabled=false;
-        }
-      } catch(e) {}
-    }, 1500);
-  } catch(e) { toast('Error: '+e, 3000); btn.textContent='Upload to PS5'; btn.disabled=false; }
-}
-
-let nasPath = '';
-async function nasBrowse(subdir) {
-  const box = document.getElementById('gf-files');
-  nasPath = (subdir || '').replace(/^\\/+/, '');
-  box.innerHTML = '<div style="font-size:12px;color:var(--dim)">Loading NAS...</div>';
-  try {
-    const qs = nasPath ? '?path='+encodeURIComponent(nasPath) : '';
-    const data = await fetch('/api/nas/list'+qs).then(r=>r.json());
-    if (data.error) { box.innerHTML = '<div style="font-size:12px;color:var(--red)">'+data.error+'</div>'; return; }
-    if (!data.items || !data.items.length) { box.innerHTML = '<div style="font-size:12px;color:var(--dim)">Empty / NAS unavailable</div>'; return; }
-    let html = '';
-    if (nasPath) {
-      const parent = nasPath.includes('/') ? nasPath.substring(0, nasPath.lastIndexOf('/')) : '';
-      html += '<button class="payload-btn" onclick="nasBrowse(\\''+parent.replace(/'/g,"\\\\'")+'\\')"><span style="color:var(--accent)">&#128193; ..</span><span class="sz">UP</span></button>';
-    }
-    html += data.items.map(f => {
-      const fp = nasPath ? nasPath+'/'+f.name : f.name;
-      if (f.is_dir) {
-        return '<button class="payload-btn" onclick="nasBrowse(\\''+fp.replace(/'/g,"\\\\'")+'\\')"><span style="color:var(--accent)">&#128193; '+f.name.replace(/</g,'&lt;')+'</span><span class="sz">DIR</span></button>';
-      }
-      return '<button class="payload-btn" onclick="nasTransfer(\\''+fp.replace(/'/g,"\\\\'")+'\\',\\''+f.name.replace(/'/g,"\\\\'")+'\\')"><span>'+f.name.replace(/</g,'&lt;')+'</span><span class="sz">'+formatSize(f.size)+'</span></button>';
-    }).join('');
-    box.innerHTML = html;
-  } catch(e) { box.innerHTML='<div style="font-size:12px;color:var(--red)">NAS error: '+e+'</div>'; }
-}
-
-async function nasTransfer(nasFile, name) {
-  if (!confirm('Transfer '+name+' from NAS to PS5 ('+gameDirLabels[gameDir]+')')) return;
-  const btn = document.getElementById('gf-upload-btn');
-  btn.textContent = 'Transferring...'; btn.disabled = true;
-  toast('NAS → PS5: '+name+'...');
-  try {
-    const r = await fetch('/api/nas/transfer', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({path: nasFile, dir: gameDir, filename: name})
-    }).then(r=>r.json());
-    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.textContent='Upload to PS5'; btn.disabled=false; return; }
-    const poll = setInterval(async () => {
-      try {
-        const s = await fetch('/api/games/upload/status').then(r=>r.json());
-        document.getElementById('gf-status').textContent = s.detail || '';
-        document.getElementById('gf-progress').textContent = s.progress || '';
-        const badge = document.getElementById('gf-badge');
-        badge.textContent = s.state; badge.className = 'badge badge-' + (s.state==='running'?'deploying':s.state);
-        if (s.state === 'done' || s.state === 'failed') {
-          clearInterval(poll); toast(s.state==='done'?'Transferred!':'Failed: '+s.detail, 4000);
-          btn.textContent='Upload to PS5'; btn.disabled=false;
-        }
-      } catch(e) {}
-    }, 1500);
-  } catch(e) { toast('Error: '+e, 3000); btn.textContent='Upload to PS5'; btn.disabled=false; }
-}
-
-async function syncCheck() {
-  const btn = document.getElementById('sync-btn');
-  const box = document.getElementById('sync-results');
-  btn.textContent = 'Scanning...'; btn.disabled = true;
-  box.innerHTML = '<div style="font-size:12px;color:var(--dim)">Comparing NAS vs PS5...</div>';
-  document.getElementById('gf-files').innerHTML = '';
-  try {
-    const r = await fetch('/api/sync/check', {method:'POST'}).then(r=>r.json());
-    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.textContent='Sync Check'; btn.disabled=false; return; }
-    const poll = setInterval(async () => {
-      try {
-        const s = await fetch('/api/sync/status').then(r=>r.json());
-        if (s.state === 'running') {
-          box.innerHTML = '<div style="font-size:12px;color:var(--dim)">'+s.detail+'</div>';
-        } else if (s.state === 'done') {
-          clearInterval(poll);
-          btn.textContent = 'Sync Check'; btn.disabled = false;
-          renderSyncResults(s);
-        } else if (s.state === 'failed') {
-          clearInterval(poll);
-          btn.textContent = 'Sync Check'; btn.disabled = false;
-          box.innerHTML = '<div style="font-size:12px;color:var(--red)">'+s.detail+'</div>';
-        }
-      } catch(e) {}
-    }, 1500);
-  } catch(e) { toast('Error: '+e, 3000); btn.textContent='Sync Check'; btn.disabled=false; }
-}
-
-function renderSyncResults(s) {
-  const box = document.getElementById('sync-results');
-  if (!s.results || !s.results.length) { box.innerHTML = '<div style="font-size:12px;color:var(--dim)">No data</div>'; return; }
-  let totalMissing = 0;
-  s.results.forEach(r => { totalMissing += (r.missing||[]).length; });
-  let html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">'
-    + '<span style="font-size:13px;font-weight:600;color:'+(totalMissing?'var(--accent)':'var(--green)')+'\">'
-    + (totalMissing ? totalMissing+' game'+(totalMissing>1?'s':'')+' on NAS not on PS5' : 'PS5 is up to date') + '</span>';
-  if (totalMissing) {
-    html += '<div style="display:flex;gap:6px">'
-      + '<button class="pill pill-accent" style="font-size:11px;padding:5px 14px" onclick="syncAllMissing()">Sync All</button>'
-      + '<button class="pill pill-blue" style="font-size:11px;padding:5px 14px" onclick="syncSelected()">Sync Selected</button>'
-      + '</div>';
-  }
-  html += '</div>';
-  window._syncMissing = [];
-  s.results.forEach(r => {
-    if (r.error) {
-      html += '<div style="font-size:11px;color:var(--red);margin-bottom:4px">'+r.platform+': '+r.error+'</div>';
-      return;
-    }
-    const count = (r.missing||[]).length;
-    html += '<div style="font-size:11px;color:var(--dim);margin:8px 0 4px;text-transform:uppercase;letter-spacing:1px;font-weight:600">'
-      + r.platform + ' <span style="font-weight:400">(NAS: '+r.nas_count+' / PS5: '+r.ps5_count+')</span></div>';
-    if (!count) {
-      html += '<div style="font-size:12px;color:var(--green);padding:4px 0">All synced</div>';
-      return;
-    }
-    r.missing.forEach((f, idx) => {
-      const gIdx = window._syncMissing.length;
-      window._syncMissing.push(f);
-      const esc = f.name.replace(/</g,'&lt;').replace(/'/g,"\\\\'");
-      const path = f.nas_path.replace(/'/g,"\\\\'");
-      const isDir = f.is_dir ? 'true' : 'false';
-      const icon = f.is_dir ? '&#128193; ' : '';
-      html += '<div style="display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--border);padding:4px 0">'
-        + '<input type="checkbox" class="sync-cb" data-idx="'+gIdx+'" style="accent-color:var(--accent);width:16px;height:16px;flex-shrink:0" checked>'
-        + '<button class="payload-btn" style="flex:1;margin:0" onclick="nasTransferDir(\\''+path+'\\',\\''+esc+'\\','+isDir+')">'
-        + '<span style="color:var(--accent)">'+icon+f.name.replace(/</g,'&lt;')+'</span>'
-        + '<span class="sz">'+(f.is_dir?'DIR':formatSize(f.size))+'</span></button></div>';
+function browseNas(path) {
+  const up = path ? button('Up one folder', () => browseNas(path.split('/').slice(0, -1).join('/')), 'quiet') : null;
+  browse('/api/nas/list?path=' + encodeURIComponent(path), f => {
+    const full = path ? path + '/' + f.name : f.name;
+    const copy = button('Copy', () => {
+      if (confirm('Copy ' + f.name + ' to the PS5 as a ' + PLATFORMS[platform][0] + ' game?'))
+        post('/api/games/nas', {path: full, filename: f.name, is_dir: f.is_dir, dir: platform});
     });
-  });
-  box.innerHTML = html;
+    return f.is_dir ? [button('Open', () => browseNas(full), 'quiet'), path ? copy : null] : [copy];
+  }).then(() => { if (up) $('files').prepend(up); });
 }
 
-function nasTransferDir(nasFile, name, isDir) {
-  if (!confirm('Transfer '+name+' from NAS to PS5?')) return;
-  const btn = document.getElementById('gf-upload-btn');
-  btn.textContent = 'Transferring...'; btn.disabled = true;
-  toast('NAS -> PS5: '+name+'...');
-  fetch('/api/nas/transfer', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({path: nasFile, dir: gameDir, filename: name, is_dir: isDir})
-  }).then(r=>r.json()).then(r => {
-    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.textContent='Upload to PS5'; btn.disabled=false; return; }
-    pollXferStatus();
-  }).catch(e => { toast('Error: '+e, 3000); btn.textContent='Upload to PS5'; btn.disabled=false; });
+$('setup').onclick = () => post('/api/setup');
+$('auto').onclick = () => post('/api/autodeploy/toggle');
+$('sync').onclick = runSync;
+const NAS_MAP = {ps2:'PS2',ps3:'PS3',ps4:'PS4',ps5:'PS5',wii:'Wii',wiiu:'WiiU','switch':'Switch'};
+function browsePS5() {
+  browse('/api/games/list?dir=' + platform, f => [button('Delete', () => {
+    if (confirm('Delete ' + f.name + ' from the PS5?'))
+      post('/api/games/delete', {name: f.name, dir: platform}).then(ok => { if (ok) { toast('Deleted ' + f.name); browsePS5(); } });
+  }, 'quiet')]);
 }
+$('b-ps5').onclick = browsePS5;
+$('b-nas').onclick = () => browseNas(NAS_MAP[platform] || '');
+$('b-local').onclick = () => browse('/api/games/local', f => [button('Copy', () => post('/api/games/local', {filename: f.name, dir: platform}))]);
+$('url').oninput = () => {
+  try { $('fname').value = decodeURIComponent(new URL($('url').value).pathname.split('/').pop()); } catch (e) {}
+};
+$('b-url').onclick = async () => {
+  if (await post('/api/games/url', {url: $('url').value, filename: $('fname').value, dir: platform})) $('url').value = $('fname').value = '';
+};
 
-function syncAllMissing() {
-  if (!confirm('Sync all missing games from NAS to PS5?')) return;
-  toast('Syncing all missing games...');
-  fetch('/api/sync/all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({})})
-    .then(r=>r.json()).then(r => {
-      if (!r.ok) { toast('Failed: '+r.error, 3000); return; }
-      toast('Syncing '+r.count+' games...'); pollXferStatus();
-    }).catch(e => toast('Error: '+e, 3000));
-}
-
-function syncSelected() {
-  const cbs = document.querySelectorAll('.sync-cb:checked');
-  if (!cbs.length) { toast('No games selected', 2000); return; }
-  const items = [];
-  cbs.forEach(cb => { items.push(window._syncMissing[parseInt(cb.dataset.idx)]); });
-  if (!confirm('Sync '+items.length+' selected game'+(items.length>1?'s':'')+' to PS5?')) return;
-  toast('Syncing '+items.length+' games...');
-  fetch('/api/sync/all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({items})})
-    .then(r=>r.json()).then(r => {
-      if (!r.ok) { toast('Failed: '+r.error, 3000); return; }
-      pollXferStatus();
-    }).catch(e => toast('Error: '+e, 3000));
-}
-
-function pollXferStatus() {
-  const btn = document.getElementById('gf-upload-btn');
-  btn.textContent = 'Syncing...'; btn.disabled = true;
-  const poll = setInterval(async () => {
-    try {
-      const s = await fetch('/api/games/upload/status').then(r=>r.json());
-      document.getElementById('gf-status').textContent = s.detail || '';
-      document.getElementById('gf-progress').textContent = s.progress || '';
-      const badge = document.getElementById('gf-badge');
-      badge.textContent = s.state; badge.className = 'badge badge-' + (s.state==='running'?'deploying':s.state);
-      if (s.state === 'done' || s.state === 'failed') {
-        clearInterval(poll); toast(s.state==='done'?'Sync complete!':'Failed: '+s.detail, 4000);
-        btn.textContent='Upload to PS5'; btn.disabled=false;
-      }
-    } catch(e) {}
-  }, 1500);
-}
-
-async function uploadFW(which) {
-  const names = {ps3fw: 'PS3 Firmware', ps2bios: 'PS2 BIOS'};
-  const btn = document.getElementById(which + '-btn');
-  btn.querySelector('h3').textContent = 'Uploading...';
-  btn.setAttribute('disabled','');
-  toast('Uploading ' + names[which] + ' via FTP...');
+async function refreshLogs() {
+  if (!$('advanced').open) return;
   try {
-    const r = await fetch('/api/upload-fw', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({which})
-    }).then(r => r.json());
-    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.querySelector('h3').textContent=names[which]; btn.removeAttribute('disabled'); return; }
-    const poll = setInterval(async () => {
-      try {
-        const s = await fetch('/api/upload-fw/status').then(r => r.json());
-        document.getElementById('fw-status').textContent = s.detail || '';
-        const badge = document.getElementById('fw-badge');
-        badge.textContent = s.state; badge.className = 'badge badge-' + s.state;
-        if (s.state === 'done') { clearInterval(poll); toast(names[which]+' uploaded!', 4000); btn.querySelector('h3').textContent=names[which]; btn.removeAttribute('disabled'); }
-        else if (s.state === 'failed') { clearInterval(poll); toast('Failed: '+s.detail, 4000); btn.querySelector('h3').textContent=names[which]; btn.removeAttribute('disabled'); }
-      } catch(e) {}
-    }, 2000);
-  } catch(e) { toast('Error: '+e, 3000); btn.querySelector('h3').textContent=names[which]; btn.removeAttribute('disabled'); }
-}
-
-async function deployApps() {
-  const btn = document.getElementById('apps-btn');
-  btn.querySelector('h3').textContent = 'Installing...';
-  btn.setAttribute('disabled','');
-  toast('Deploying Playden 0.14 + SMP + stores + HEN...');
-  try {
-    const r = await fetch('/api/deploy-apps', {method:'POST'}).then(r => r.json());
-    if (!r.ok) { toast('Failed: '+r.error, 3000); btn.querySelector('h3').textContent='Install Apps'; btn.removeAttribute('disabled'); return; }
-    const poll = setInterval(async () => {
-      try {
-        const s = await fetch('/api/deploy-apps/status').then(r => r.json());
-        document.getElementById('apps-status').textContent = s.detail || '';
-        if (s.state === 'done') { clearInterval(poll); toast('Apps deployed!', 4000); btn.querySelector('h3').textContent='Install Apps'; btn.removeAttribute('disabled'); }
-        else if (s.state === 'failed') { clearInterval(poll); toast('Failed: '+s.detail, 4000); btn.querySelector('h3').textContent='Install Apps'; btn.removeAttribute('disabled'); }
-      } catch(e) {}
-    }, 2000);
-  } catch(e) { toast('Error: '+e, 3000); btn.querySelector('h3').textContent='Install Apps'; btn.removeAttribute('disabled'); }
-}
-
-async function deployAll() {
-  const btn = document.getElementById('deploy-btn');
-  btn.querySelector('h3').textContent = 'Sending...';
-  toast('Deploying payloads...');
-  const r = await fetch('/api/deploy-all', {method:'POST'}).then(r => r.json());
-  btn.querySelector('h3').textContent = 'Send Payloads';
-  toast(r.ok ? 'All deployed!' : 'Deploy failed', 3000);
-  refresh();
-}
-
-async function toggleAD() {
-  await fetch('/api/autodeploy/toggle', {method:'POST'});
-  refresh();
-}
-
-let termLive = true;
-function colorLine(raw) {
-  let line = raw.replace(/^\\S+\\s+\\S+\\s+\\S+\\[\\d+\\]:\\s*/, '');
-  if (!line) line = raw;
-  let cls = 't-log';
-  if (/ERR|FAIL|error|panic|crash/i.test(line)) cls = 't-err';
-  else if (/WARN|timeout/i.test(line)) cls = 't-warn';
-  else if (/sent|success|running|ready|served/i.test(line)) cls = 't-ok';
-  else if (/sending|send|upload/i.test(line)) cls = 't-send';
-  else if (/HEN|kstuff|bootstrapper|AniketosHEN/i.test(line)) cls = 't-hen';
-  return `<span class="${cls}">${line.replace(/&/g,'&amp;').replace(/</g,'&lt;')}</span>`;
-}
-
-async function refreshTerm() {
-  if (!termLive) return;
-  try {
-    const data = await fetch('/api/terminal').then(r => r.json());
-    const box = document.getElementById('terminal');
-    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
-    box.innerHTML = data.lines.map(colorLine).join('\\n');
-    if (atBottom) box.scrollTop = box.scrollHeight;
-  } catch(e) {}
-}
-
-function toggleTerm() {
-  termLive = !termLive;
-  const btn = document.getElementById('term-toggle');
-  btn.textContent = termLive ? 'LIVE' : 'PAUSED';
-  btn.className = 'pill pill-ghost' + (termLive ? ' active' : '');
-}
-
-let minimized = false;
-function toggleMinimize() {
-  minimized = !minimized;
-  const wrap = document.getElementById('terminal-wrap');
-  wrap.className = minimized ? 'minimized' : '';
-  document.getElementById('min-toggle').innerHTML = minimized ? '&#9650;' : '&#9660;';
-  document.body.style.paddingBottom = minimized ? '56px' : '38vh';
-}
-
-let plOpen = false;
-function togglePayloads() {
-  plOpen = !plOpen;
-  document.getElementById('payloads').className = 'collapse-body' + (plOpen ? ' open' : '');
-  document.getElementById('pl-toggle').textContent = plOpen ? 'Hide' : 'Show all';
-}
-let logOpen = false;
-function toggleLog() {
-  logOpen = !logOpen;
-  document.getElementById('log-body').className = 'collapse-body' + (logOpen ? ' open' : '');
-  document.getElementById('log-toggle').textContent = logOpen ? 'Hide' : 'Show';
-}
-
-async function loadApps() {
-  try {
-    const data = await fetch('/api/apps/list').then(r=>r.json());
-    const appBox = document.getElementById('ha-apps');
-    appBox.innerHTML = data.apps.map(a =>
-      `<div class="deploy-card" onclick="deployApp('${a.key}')" id="ha-${a.key}">
-        <span class="ic">${a.icon}</span>
-        <h3>${a.name}</h3>
-        <p>${a.desc}</p>
-      </div>`
-    ).join('');
-    const biosBox = document.getElementById('ha-bios');
-    if (data.bios && data.bios.length) {
-      biosBox.innerHTML = data.bios.map(b =>
-        `<button class="payload-btn" onclick="deployBios('${b.key}')">
-          <span>${b.name}</span><span class="sz">${b.desc}</span>
-        </button>`
-      ).join('');
+    const r = await get('/api/logs');
+    for (const [id, lines] of [['log-host', r.host], ['log-dash', r.dashboard]]) {
+      const box = $(id), stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+      if (String(getSelection())) continue;
+      box.textContent = lines.join('\n');
+      if (stick) box.scrollTop = box.scrollHeight;
     }
-  } catch(e) {}
+  } catch (e) {}
 }
+$('advanced').ontoggle = refreshLogs;
 
-async function deployApp(key) {
-  if (!confirm('Deploy this app from NAS to PS5 via FTP?')) return;
-  toast('Deploying from NAS to PS5...');
-  try {
-    const r = await fetch('/api/apps/deploy', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({app: key})
-    }).then(r=>r.json());
-    if (!r.ok) { toast('Failed: '+r.error, 3000); return; }
-    pollAppDeploy();
-  } catch(e) { toast('Error: '+e, 3000); }
+async function init() {
+  setPlatform('ps2');
+  refresh();
+  catalog = await get('/api/apps/list');
+  $('bios').replaceChildren(
+    row('PS3 firmware', 'Required by PS5SX3', button('Copy', () => post('/api/upload-fw', {which: 'ps3fw'}))),
+    row('OpenPS2BIOS', 'Free PS2 BIOS replacement', button('Copy', () => post('/api/upload-fw', {which: 'ps2bios'}))),
+    ...catalog.bios.map(b => row(b.name, b.desc, button('Copy', () => post('/api/apps/deploy', {bios: b.key})))));
+  if (st) render();
+  const payloads = await get('/api/payloads');
+  $('payloads').replaceChildren(...payloads.map(p => row(p.name, p.path + ', ' + p.size_human, button('Send', () => {
+    if (confirm('Send ' + p.name + ' to the PS5?')) post('/api/send', {path: p.path}).then(ok => ok && toast('Sent ' + p.name));
+  }, 'quiet'))));
 }
-
-async function deployBios(key) {
-  if (!confirm('Deploy this BIOS from NAS to PS5?')) return;
-  toast('Deploying BIOS to PS5...');
-  try {
-    const r = await fetch('/api/apps/deploy', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({bios: key})
-    }).then(r=>r.json());
-    if (!r.ok) { toast('Failed: '+r.error, 3000); return; }
-    pollAppDeploy();
-  } catch(e) { toast('Error: '+e, 3000); }
-}
-
-function pollAppDeploy() {
-  const poll = setInterval(async () => {
-    try {
-      const s = await fetch('/api/apps/deploy/status').then(r=>r.json());
-      document.getElementById('ha-status').textContent = s.detail || '';
-      document.getElementById('ha-progress').textContent = s.progress || '';
-      const badge = document.getElementById('ha-badge');
-      badge.textContent = s.state;
-      badge.className = 'badge badge-' + (s.state==='running'?'deploying':s.state);
-      if (s.state === 'done' || s.state === 'failed') {
-        clearInterval(poll);
-        toast(s.state==='done' ? 'Deployed!' : 'Failed: '+s.detail, 4000);
-      }
-    } catch(e) {}
-  }, 1500);
-}
-
-loadApps();
-loadPayloads();
-refresh();
-refreshTerm();
+init();
 setInterval(refresh, 3000);
-setInterval(refreshTerm, 2000);
+setInterval(refreshLogs, 3000);
 </script>
 </body>
 </html>"""
@@ -1839,193 +1295,155 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def serve_app_file(self, rel_path):
+        safe = Path(rel_path)
+        if ".." in safe.parts:
+            self.send_error(403)
+            return
+        fpath = APPS_DIR / safe
+        if not fpath.is_file():
+            self.send_error(404)
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", fpath.stat().st_size)
+            self.end_headers()
+            with open(fpath, "rb") as f:
+                while chunk := f.read(65536):
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length)) if length else {}
+
     def do_GET(self):
-        if self.path == "/":
+        url = urlparse(self.path)
+        query = parse_qs(url.query)
+        path = url.path
+        if path == "/":
             self.respond_html(DASHBOARD_HTML)
-        elif self.path == "/api/status":
-            self.respond_json(ps5_status())
-        elif self.path == "/api/payloads":
-            self.respond_json(list_payloads())
-        elif self.path == "/api/autodeploy":
+        elif path == "/api/status":
             self.respond_json({
-                "enabled": autodeploy_enabled(),
+                **ps5_status(),
+                "auto": autodeploy_enabled(),
                 "watcher": watcher_status,
+                "app_job": deploy_app_status,
+                "xfer_job": xfer_status,
+                "fw_job": fw_upload_status,
             })
-        elif self.path == "/api/terminal" or self.path.startswith("/api/terminal?"):
-            self.respond_json({"lines": get_terminal(100)})
-        elif self.path == "/api/log":
+        elif path == "/api/payloads":
+            self.respond_json(list_payloads())
+        elif path == "/api/logs":
             with lock:
                 lines = list(log_lines)
-            self.respond_json({"lines": lines})
-        elif self.path == "/api/deploy-apps/status":
-            self.respond_json(deploy_apps_status)
-        elif self.path == "/api/upload-fw/status":
-            self.respond_json(fw_upload_status)
-        elif self.path == "/api/games/upload/status":
-            self.respond_json(xfer_status)
-        elif self.path.startswith("/api/games/list"):
-            from urllib.parse import parse_qs, urlparse
-            qs = parse_qs(urlparse(self.path).query)
-            d = qs.get("dir", ["ps2"])[0]
-            remote = GAME_DIRS.get(d, GAME_DIRS["ps2"])
-            self.respond_json(ftp_list_dir(remote))
-        elif self.path == "/api/games/local":
-            self.respond_json(list_local_uploads())
-        elif self.path.startswith("/api/nas/list"):
-            from urllib.parse import parse_qs, urlparse
-            qs = parse_qs(urlparse(self.path).query)
-            subdir = qs.get("path", [""])[0]
-            self.respond_json(nas_list_dir(subdir))
-        elif self.path == "/api/sync/status":
-            self.respond_json(sync_status)
-        elif self.path == "/api/apps/list":
+            self.respond_json({"dashboard": lines, "host": get_terminal(100)})
+        elif path == "/api/apps/list":
             self.respond_json({
-                "apps": NAS_APPS,
-                "bios": NAS_BIOS_FILES,
+                "apps": [{k: a.get(k) for k in ("key", "group", "name", "desc", "manual")} for a in APPS],
+                "bios": [{k: b[k] for k in ("key", "name", "desc")} for b in NAS_BIOS_FILES],
             })
-        elif self.path == "/api/apps/deploy/status":
-            self.respond_json(deploy_app_status)
+        elif path == "/api/apps/installed":
+            try:
+                self.respond_json({"ok": True, "installed": ps5_app_state()})
+            except Exception as e:
+                self.respond_json({"ok": False, "error": str(e)})
+        elif path == "/api/games/list":
+            platform = query.get("dir", ["ps2"])[0]
+            try:
+                self.respond_json({"error": "", "items": ftp_list_dir(GAME_DIRS.get(platform, GAME_DIRS["ps2"]))})
+            except Exception:
+                self.respond_json({"error": "The PS5 is not reachable. Jailbreak it first.", "items": []})
+        elif path == "/api/games/local":
+            self.respond_json({"error": "", "items": list_local_uploads()})
+        elif path == "/api/nas/list":
+            self.respond_json(nas_list_dir(query.get("path", [""])[0]))
+        elif path == "/api/sync/status":
+            self.respond_json(sync_status)
+        elif path.startswith("/apps/"):
+            self.serve_app_file(path[6:])
         else:
             self.send_error(404)
 
     def do_POST(self):
-        if self.path == "/api/deploy-apps":
-            has_script = DEPLOY_APPS_SCRIPT.exists()
-            if not has_script:
-                self.respond_json({"ok": False, "error": "deploy script not found"})
-            elif deploy_apps_status.get("state") == "running":
-                self.respond_json({"ok": False, "error": "already running"})
-            else:
-                start_deploy_apps()
-                self.respond_json({"ok": True})
-            return
-        elif self.path == "/api/send":
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length)) if length else {}
-            path = body.get("path", "")
-            ok, msg = send_payload(path)
-            self.respond_json({"ok": ok, "error": "" if ok else msg})
-        elif self.path == "/api/deploy-all":
-            ok = deploy_all()
-            self.respond_json({"ok": ok})
+        body = self.read_json()
+        busy = "Something else is still running. Wait for it to finish."
+        ok, error = False, busy
+        if self.path == "/api/send":
+            ok, error = send_payload(body.get("path", ""))
+        elif self.path == "/api/setup":
+            ok = start_app_job("Setup", setup_job)
         elif self.path == "/api/autodeploy/toggle":
             set_autodeploy(not autodeploy_enabled())
-            log(f"Auto-deploy {'enabled' if autodeploy_enabled() else 'disabled'}")
-            self.respond_json({"enabled": autodeploy_enabled()})
+            log(f"Auto-setup {'enabled' if autodeploy_enabled() else 'disabled'}")
+            ok = True
         elif self.path == "/api/upload-fw":
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length)) if length else {}
-            which = body.get("which", "")
-            if which == "ps3fw":
-                if start_fw_upload(PS3_FW_LOCAL, PS3_FW_REMOTE, "PS3 Firmware v4.93"):
-                    self.respond_json({"ok": True})
-                else:
-                    self.respond_json({"ok": False, "error": "upload already running"})
-            elif which == "ps2bios":
-                if start_fw_upload(PS2_BIOS_LOCAL, PS2_BIOS_REMOTE, "OpenPS2BIOS 0.8"):
-                    self.respond_json({"ok": True})
-                else:
-                    self.respond_json({"ok": False, "error": "upload already running"})
+            files = {"ps3fw": (PS3_FW_LOCAL, PS3_FW_REMOTE, "PS3 firmware"),
+                     "ps2bios": (PS2_BIOS_LOCAL, PS2_BIOS_REMOTE, "OpenPS2BIOS")}
+            which = files.get(body.get("which"))
+            ok, error = (start_fw_upload(*which), busy) if which else (False, "unknown file")
+        elif self.path == "/api/games/delete":
+            platform = body.get("dir")
+            name = body.get("name", "").strip()
+            if platform not in GAME_DIRS or not name or "/" in name:
+                ok, error = False, "pick a platform and a file name"
             else:
-                self.respond_json({"ok": False, "error": "unknown firmware type"})
-        elif self.path == "/api/games/upload":
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length)) if length else {}
-            url = body.get("url", "").strip()
-            d = body.get("dir", "ps2")
-            filename = body.get("filename", "").strip()
-            if not url or not filename:
-                self.respond_json({"ok": False, "error": "url and filename required"})
-            elif d not in GAME_DIRS:
-                self.respond_json({"ok": False, "error": "invalid dir"})
-            elif start_xfer_url(url, GAME_DIRS[d], filename):
-                self.respond_json({"ok": True})
-            else:
-                self.respond_json({"ok": False, "error": "transfer already running"})
-        elif self.path == "/api/games/upload-local":
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length)) if length else {}
-            filename = body.get("filename", "").strip()
-            d = body.get("dir", "ps2")
-            if not filename:
-                self.respond_json({"ok": False, "error": "filename required"})
-            elif d not in GAME_DIRS:
-                self.respond_json({"ok": False, "error": "invalid dir"})
-            else:
-                local_path = str(UPLOADS_DIR / filename)
-                if not os.path.isfile(local_path):
-                    self.respond_json({"ok": False, "error": "file not found in uploads/"})
-                elif start_xfer_local(local_path, GAME_DIRS[d], filename):
-                    self.respond_json({"ok": True})
-                else:
-                    self.respond_json({"ok": False, "error": "transfer already running"})
-        elif self.path == "/api/nas/transfer":
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length)) if length else {}
-            nas_path = body.get("path", "").strip()
-            d = body.get("dir", "ps2")
-            filename = body.get("filename", "").strip()
-            is_dir = body.get("is_dir", False)
-            if not nas_path or not filename:
-                self.respond_json({"ok": False, "error": "path and filename required"})
-            elif d not in GAME_DIRS:
-                self.respond_json({"ok": False, "error": "invalid dir"})
-            elif xfer_status.get("state") == "running":
-                self.respond_json({"ok": False, "error": "transfer already running"})
-            elif is_dir:
-                threading.Thread(target=folder_to_ps5_worker,
-                                 args=(nas_path, GAME_DIRS[d], filename),
-                                 daemon=True).start()
-                self.respond_json({"ok": True})
-            elif start_nas_transfer(nas_path, GAME_DIRS[d], filename):
-                self.respond_json({"ok": True})
-            else:
-                self.respond_json({"ok": False, "error": "transfer already running"})
+                remote = f"{GAME_DIRS[platform]}/{name}"
+                try:
+                    ftp_delete_recursive(remote)
+                    ok, error = True, ""
+                    log(f"Deleted {name} from {GAME_DIRS[platform]}")
+                except Exception as e:
+                    ok, error = False, f"Delete failed: {e}"
+        elif self.path in ("/api/games/url", "/api/games/local", "/api/games/nas"):
+            ok, error = self.start_game_transfer(body)
         elif self.path == "/api/sync/check":
-            if start_sync_check():
-                self.respond_json({"ok": True})
-            else:
-                self.respond_json({"ok": False, "error": "sync check already running"})
+            ok = start_sync_check()
         elif self.path == "/api/sync/all":
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length)) if length else {}
             items = body.get("items", [])
-            if not items:
-                all_missing = []
-                for r in sync_status.get("results", []):
-                    all_missing.extend(r.get("missing", []))
-                items = all_missing
-            if not items:
-                self.respond_json({"ok": False, "error": "no items to sync"})
-            elif start_sync_all(items):
-                self.respond_json({"ok": True, "count": len(items)})
+            if not items or any(i.get("game_key") not in GAME_DIRS for i in items):
+                error = "nothing to sync"
             else:
-                self.respond_json({"ok": False, "error": "transfer already running"})
+                ok = start_xfer("Sync", lambda st: sync_items(items, st))
         elif self.path == "/api/apps/deploy":
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length)) if length else {}
-            app_key = body.get("app", "")
-            bios_key = body.get("bios", "")
-            if app_key:
-                app = next((a for a in NAS_APPS if a["key"] == app_key), None)
-                if not app:
-                    self.respond_json({"ok": False, "error": "unknown app"})
-                elif start_deploy_app(app):
-                    self.respond_json({"ok": True})
-                else:
-                    self.respond_json({"ok": False, "error": "deploy already running"})
-            elif bios_key:
-                bios = next((b for b in NAS_BIOS_FILES if b["key"] == bios_key), None)
-                if not bios:
-                    self.respond_json({"ok": False, "error": "unknown BIOS"})
-                elif start_deploy_bios(bios):
-                    self.respond_json({"ok": True})
-                else:
-                    self.respond_json({"ok": False, "error": "deploy already running"})
+            app = next((a for a in APPS if a["key"] == body.get("app")), None)
+            bios = next((b for b in NAS_BIOS_FILES if b["key"] == body.get("bios")), None)
+            if app:
+                ok = start_app_job(app["name"], lambda st: install_app(app, st))
+            elif bios:
+                ok = start_app_job(bios["name"], lambda st: bios_to_ps5(bios, st))
             else:
-                self.respond_json({"ok": False, "error": "app or bios key required"})
+                error = "unknown app"
         else:
             self.send_error(404)
+            return
+        self.respond_json({"ok": ok, "error": "" if ok else error})
+
+    def start_game_transfer(self, body):
+        platform = body.get("dir")
+        name = body.get("filename", "").strip()
+        if platform not in GAME_DIRS or not name or "/" in name:
+            return False, "pick a platform and a file name"
+        remote = f"{game_target(platform, name)}/{name}"
+        if self.path == "/api/games/url":
+            url = body.get("url", "").strip()
+            if not url.startswith(("http://", "https://")):
+                return False, "enter an http or https link"
+            job = lambda st: url_to_ps5(url, remote, st) and None
+        elif self.path == "/api/games/local":
+            local = UPLOADS_DIR / name
+            if not local.is_file():
+                return False, "file not found in uploads/"
+            job = lambda st: local_to_ps5(local, remote, st)
+        else:
+            item = {"nas_path": body.get("path", ""), "name": name, "game_key": platform,
+                    "is_dir": body.get("is_dir", False)}
+            if not item["nas_path"]:
+                return False, "no NAS path given"
+            job = lambda st: nas_item_to_ps5(item, st)
+        return start_xfer(name, job), "A transfer is already running."
 
 
 def main():
@@ -2036,7 +1454,7 @@ def main():
     t = threading.Thread(target=watcher_loop, daemon=True)
     t.start()
 
-    server = http.server.HTTPServer(("0.0.0.0", LISTEN_PORT), Handler)
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), Handler)
     log(f"Dashboard ready at http://0.0.0.0:{LISTEN_PORT}")
     try:
         server.serve_forever()

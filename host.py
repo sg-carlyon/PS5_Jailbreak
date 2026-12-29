@@ -25,12 +25,15 @@ CONFIG_DIR = os.path.join(ROOT, "config")
 # Use user-writable path for dns.conf to avoid permission issues
 DNS_CONF = os.path.join(tempfile.gettempdir(), "galberik_dns.conf")
 DNS_SCRIPT = os.path.join(ROOT, "scripts", "fakedns.py")
-AUTO_HEN_DEFAULT = os.path.join(ROOT, "artifacts", "aniketoshen-1400", "bootstrapper.elf")
+AUTO_HEN_DEFAULT = os.path.join(ROOT, "artifacts", "nexhen", "nexHEN-PS5.elf")
 AUTO_KSTUFF_DEFAULT = os.path.join(
-    ROOT, "artifacts", "kstuff", "kstuff-ng-fastrace.elf"
+    ROOT, "artifacts", "kstuff", "kstuff-ng-p2k-1.06.2.elf"
 )
 PS5_IP = os.environ.get("PS5_IP", "")
 AUTO_KSTUFF_CLI = AUTO_KSTUFF_DEFAULT
+_NEXHEN_KSTUFF_14XX = os.path.join(ROOT, "artifacts", "nexhen", "kstuff-14xx.elf")
+NEXHEN_PORT = 9028
+HEN_PORTS = (NEXHEN_PORT, 5055, 9048)
 SHELLUI_RESET_HELPER = os.path.join(
     ROOT, "artifacts", "shellui-reset", "shellui-toolbox.elf"
 )
@@ -204,22 +207,23 @@ def console_state(force=False):
     """Best-effort view of the console from the host side.
 
     9021 is elfldr/socksrv (the jailbreak process stays alive after the probe);
-    5055 is the HEN HTTP API and 9048 is its control listener.  The public
-    /api/v1/health endpoint reports whether ShellUI/Toolbox is actually
-    connected, which distinguishes a healthy HEN from a half-started one.
+    9028 is nexHEN's daemon, which only listens once it is up.  For AniketosHEN,
+    5055 is the HTTP API and 9048 its control listener; its /api/v1/health
+    endpoint reports whether ShellUI/Toolbox is actually connected.
     """
     now = time.time()
     with _STATE_LOCK:
         if not force and _STATE_CACHE["data"] and now - _STATE_CACHE["time"] < 1.0:
             return dict(_STATE_CACHE["data"])
-    ports = {port: port_open(PS5_IP, port, 0.25) for port in (9021, 5055, 9048)}
+    ports = {port: port_open(PS5_IP, port, 0.25) for port in (9021,) + HEN_PORTS}
     health = fetch_json(5055, "/api/v1/health", 0.8) if ports[5055] else None
     health_data = health.get("data") if isinstance(health, dict) else None
     if not isinstance(health_data, dict):
         health_data = {}
-    shellui = bool(health_data.get("shellui"))
+    nexhen = ports[NEXHEN_PORT]
+    shellui = bool(nexhen or health_data.get("shellui"))
     hen_http = bool(health_data)
-    hen_running = bool(ports[5055] or ports[9048] or hen_http)
+    hen_running = bool(nexhen or ports[5055] or ports[9048])
     jailbroken = bool(ports[9021])
     if jailbroken and shellui:
         label = "jailbroken + HEN healthy"
@@ -234,7 +238,7 @@ def console_state(force=False):
         "hen_running": hen_running,
         "hen_http": hen_http,
         "shellui": shellui,
-        "hen_version": str(health_data.get("version", "")) if health_data else "",
+        "hen_version": "nexHEN" if nexhen else str(health_data.get("version", "")),
         "ports": {str(k): bool(v) for k, v in ports.items()},
         "label": label,
         "updated": int(now),
@@ -252,6 +256,10 @@ def wait_port(host, port, seconds):
             return True
         time.sleep(0.2)
     return port_open(host, port, 0.3)
+
+
+def hen_running():
+    return any(port_open(PS5_IP, port, 0.3) for port in HEN_PORTS)
 
 
 def resolve_bootstrapper(path):
@@ -333,9 +341,10 @@ def auto_hen_worker(force=False):
             print("[LOG] AUTO-HEN: TCP 9021 did not open", flush=True)
             set_hen_status("failed", "TCP 9021 did not open; is the jailbreak ready?")
             return
-        if not force and wait_port(PS5_IP, 9048, 0.3):
-            print("[LOG] AUTO-HEN: HEN already running (9048 open)", flush=True)
-            set_hen_status("live", "HEN already running (TCP 9048 open).")
+        already_running = hen_running()
+        if not force and already_running:
+            print("[LOG] AUTO-HEN: HEN already running", flush=True)
+            set_hen_status("live", "HEN already running.")
             return
         if AUTO_HEN:
             resolve_bootstrapper(AUTO_HEN_CLI)
@@ -343,19 +352,28 @@ def auto_hen_worker(force=False):
             print("[LOG] AUTO-HEN: bootstrapper missing: %s" % AUTO_HEN_CLI, flush=True)
             set_hen_status("failed", "bootstrapper missing on host: %s" % AUTO_HEN_CLI)
             return
-        if AUTO_KSTUFF:
-            if os.path.isfile(AUTO_KSTUFF_CLI):
-                set_hen_status("kstuff", "Sending P3 kstuff (%d MB) to the PS5..." %
-                               (os.path.getsize(AUTO_KSTUFF_CLI) // (1024 * 1024)))
-                send_kstuff_to_9021(AUTO_KSTUFF_CLI)
-                set_hen_status("sending", "P3 kstuff sent — waiting for User's Guide to close before sending AniketosHEN bootstrapper...")
+        hen_dir = os.path.basename(os.path.dirname(AUTO_HEN_CLI)).lower()
+        ready_port = NEXHEN_PORT if hen_dir == "nexhen" else 9048
+        kstuff_path = AUTO_KSTUFF_CLI
+        if AUTO_KSTUFF and already_running:
+            print("[LOG] AUTO-HEN: HEN reload - kstuff is already resident, not resending", flush=True)
+        elif AUTO_KSTUFF:
+            if os.path.isfile(kstuff_path):
+                set_hen_status("kstuff", "Sending kstuff %s (%d MB) to the PS5..." %
+                               (os.path.basename(kstuff_path),
+                                os.path.getsize(kstuff_path) // (1024 * 1024)))
+                send_kstuff_to_9021(kstuff_path)
+                set_hen_status("sending", "kstuff sent — waiting for User's Guide to close before sending HEN...")
             else:
-                print("[LOG] AUTO-HEN: kstuff missing (continuing): %s" % AUTO_KSTUFF_CLI, flush=True)
+                print("[LOG] AUTO-HEN: kstuff missing (continuing): %s" % kstuff_path, flush=True)
         # Do not inject into ShellUI until the User's Guide page has closed or
         # been backgrounded (auto-close window.close(), pagehide beacon, or no
         # page polling). This avoids the ShellUI-restart/system-error path.
         guide_wait_start = time.time()
-        set_hen_status("waiting_home", "P3 kstuff ready — waiting for User's Guide to close (back out to Home if it stays open)...")
+        wait_msg = "Waiting for User's Guide to close (back out to Home if it stays open)..."
+        if AUTO_KSTUFF:
+            wait_msg = "kstuff ready — " + wait_msg
+        set_hen_status("waiting_home", wait_msg)
         away = False
         why = ""
         while time.time() - guide_wait_start < 20.0:
@@ -398,12 +416,12 @@ def auto_hen_worker(force=False):
             except socket.timeout:
                 continue
         sock.close()
-        if wait_port(PS5_IP, 9048, 30):
-            print("[LOG] AUTO-HEN: HEN_LIVE (TCP 9048 open)", flush=True)
-            set_hen_status("live", "HEN live (TCP 9048 open).")
+        if wait_port(PS5_IP, ready_port, 90):
+            print("[LOG] AUTO-HEN: HEN_LIVE (TCP %d open)" % ready_port, flush=True)
+            set_hen_status("live", "HEN live (TCP %d open)." % ready_port)
         else:
-            print("[LOG] AUTO-HEN: sent but TCP 9048 did not open", flush=True)
-            set_hen_status("stalled", "Bootstrapper sent, but TCP 9048 did not open. Press Load HEN to retry.")
+            print("[LOG] AUTO-HEN: sent but TCP %d did not open" % ready_port, flush=True)
+            set_hen_status("stalled", "Bootstrapper sent, but TCP %d did not open. Press Load HEN to retry." % ready_port)
     except Exception as exc:
         print("[LOG] AUTO-HEN: failed: %s" % exc, flush=True)
         set_hen_status("failed", "HEN send failed: %s" % exc)
@@ -428,6 +446,10 @@ def shellui_reset_worker(was_connected):
     try:
         if not PS5_IP:
             set_shellui_reset_status("failed", "No PS5 IP known; pass --ps5 or open User's Guide first.")
+            return
+        if port_open(PS5_IP, NEXHEN_PORT, 0.5):
+            set_shellui_reset_status(
+                "failed", "Not available with nexHEN. Use Reload HEN instead.")
             return
         set_shellui_reset_status("running", "Resetting ShellUI and re-injecting the Toolbox...")
         if not wait_port(PS5_IP, 9021, 3):

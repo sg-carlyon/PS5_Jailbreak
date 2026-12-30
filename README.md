@@ -32,7 +32,7 @@ Kraken also gathers the tested package stack used on retail **PS5 14.00**:
 
 - **kstuff-ng no-TF P3** — sent automatically before HEN on Load HEN
 - **AniketosHEN 2.1** — 14.00 port with ShellUI watchdog
-- **ShadowMountPlus 1.7beta13** — 14.00 retail-kit fallback + on-demand app mounting
+- **ShadowMountPlus 1.7beta14a** — native 14.00–14.42 support + on-demand app mounting
 - **Orbit Store 1.9.7** — 14.00 service patch + `0777` extractor fix
 - **Global fakelib** (`ampr_emu`, `pgo_stub`, `dlc_emu`) — shared folder-game dependencies
 - **RetroArch PS5 v4.7.0-beta-4** — optional folder build
@@ -405,32 +405,25 @@ retail **PS5 14.00** unless stated otherwise.
 </details>
 
 <details>
-<summary><strong>ShadowMountPlus 1.7beta13 (PS5 14.00 retail fallback)</strong></summary>
+<summary><strong>ShadowMountPlus 1.7beta14a (PS5 14.00–14.42)</strong></summary>
 
 - **What it is:** `artifacts/shadowmountplus/shadowmountplus.elf`
-  (`3,610,368` B, SHA-256
-  `c86272e42c3a8f1e4f2017bd17fea3b6dc7c446e856afb3a4e4a76d31924f9cd`), locally
-  built from upstream 1.7beta13 (`drakmor/ShadowMountPlus`, commit `0de93f6`,
-  including 14.00–14.42 ShellCore offsets commit `575794f`).
-- **What we did to make it work:**
-  - upstream 1.7beta13 reports `no offsets for kit=TestKit firmware=0x14000039`
-    on our retail 14.00 (legacy kit queries report TestKit with no TestKit
-    profile); our patch
-    [`shadowmountplus-14.00-retail-fallback.patch`](artifacts/shadowmountplus/shadowmountplus-14.00-retail-fallback.patch)
-    falls back to the matching **retail** profile (verified matching live
-    SceShellCore offsets);
-  - paired with the AniketosHEN 2.1 `/system_tmp` fix so
-    `/system_tmp/shadowmount.sock` can bind; both are required together;
-  - keeps `app_install_all=1` for folder registrations, global fakelib and
-    emulator overrides enabled by default.
-- **Verified:** cold boot Jailbreak → Load HEN → SMP autostart logs
-  `resolved kit=Retail fw=14.00`, `hooks installed ... launch=1 sandbox=1
-  install=1`; RetroArch (`PPSA99169`) launch/close/relaunch succeeded without
-  `mount-retro.elf`; Orbit Store image `PPSA99177.ffpkg` mounted via LVD/UFS,
-  rendered UI, and unmounted cleanly; folder downloads Alisa/Ascendshaft/
-  Everlune registered and launched. 14.10 untested.
-- **Notes:** keep `mount-retro.elf` autostart **off** (it remains a manual
-  fallback). Full install/hashes:
+  (`3,667,760` B, SHA-256
+  `5972bb863c056cbc8f01631386c091057dfdf00f0fdef2f18d8953672cec5808`),
+  upstream unmodified from `drakmor/ShadowMountPlus` tag `1.7beta14a`
+  (released 2026-12-23). This version includes native retail 14.00–14.42
+  support, so the local retail-kit fallback patch is no longer needed.
+- **Changes from 1.7beta13:**
+  - alphabetical library sorting;
+  - Install All PKGs (local/USB/SMB with automatic base → update → DLC ordering);
+  - direct local patch installation;
+  - Testkit/Devkit detection improvements;
+  - 14.10 TestKit ShellCore offsets.
+- **Verified:** cold boot Jailbreak → Load HEN → SMP autostart, hooks
+  installed, on-demand app mounting and registration on retail 14.10.
+- **Notes:** the previous local retail-kit fallback patch
+  (`shadowmountplus-14.00-retail-fallback.patch`) is retained in the repo
+  for reference but is no longer applied. Full install/hashes:
   [`artifacts/shadowmountplus/README.md`](artifacts/shadowmountplus/README.md).
 
 </details>
@@ -751,8 +744,8 @@ User's Guide WebView
   **AniketosHEN 2.1** bootstrapper.
 - `probe757` scans all matching fd-table pages and injects/restores every target
   (multi-target), removing the old single-table-page miss.
-- `ShadowMountPlus 1.7beta13` mounts folder/image titles on demand via its
-  14.00 SceShellCore hooks; `orbit-store.elf` serves Orbit's web/TV API on
+- `ShadowMountPlus 1.7beta14a` mounts folder/image titles on demand via its
+  14.00–14.42 SceShellCore hooks; `orbit-store.elf` serves Orbit's web/TV API on
   `34177`; app files live under `/data/homebrew`.
 - The Kraken banner is inserted after a successful **Jailbreak**, keeping the
   pre-exploit DOM/heap layout identical to the calibrated one.

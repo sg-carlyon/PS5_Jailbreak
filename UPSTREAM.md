@@ -20,11 +20,11 @@ a clear folder to run.
 
 - `document/en/ps5/index.html`
 - `document/en/ps5/src/**` (runtime engine + `payload.probe757.js` / `payload.probe1410.js` + `probe757_payload.elf`)
-- `host.py`, `scripts/fakedns.py`, `scripts/probe_retry.py` (`host.py` auto-sends the P3 kstuff ELF to TCP 9021 before the bootstrapper on Load HEN; `--no-kstuff` disables)
+- `host.py`, `scripts/fakedns.py`, `scripts/probe_retry.py` (`host.py` auto-sends kstuff-ng-p2k to TCP 9021 before loading nexHEN)
 - `Tester/server.py`, `Tester/README.md`
 - `artifacts/aniketoshen-1400/**` (AniketosHEN 2.1 14.00 port, bootstrapper `.lzma` auto-unpacked to `.elf` on first use, patch and checksums)
-- `artifacts/kstuff/**` (kstuff-ng no-TF P3 payload, license, patches and verification notes; historical P2 retained)
-- `artifacts/shadowmountplus/**` (ShadowMountPlus 1.7beta13 14.00 retail-fallback build, patch and checksums)
+- `artifacts/kstuff/**` (kstuff-ng-p2k v1.06.3 unified ELF, historical P3/P2 payloads, license, patches and verification notes)
+- `artifacts/shadowmountplus/**` (ShadowMountPlus 1.7beta14a, upstream unmodified, patch retained for reference)
 - `artifacts/orbit-store/**` (Orbit Store 1.9.7 14.00 service patch scripts/stubs, app image checksum, global fakelib copies and checksums; `orbit-store.elf` and `PPSA99177.ffpkg` are release assets)
 - `artifacts/retroarch/**` (optional RetroArch v4.7.0-beta-4 14.00 folder build notes, libc hash fix, `mount-retro.elf` and checksums; full ZIP is a v1.1.0 release asset)
 - `artifacts/payload-manager/**` (optional unmodified upstream PS5 Payload Manager v0.6.6 ELF, GPL-3.0 licence, checksum and 14.00 verification notes)
@@ -58,7 +58,19 @@ a clear folder to run.
   watchdog (~15 s). 14.10 remains untested. Details:
   `artifacts/aniketoshen-1400/README.md`.
 
-## kstuff-ng payload — P3
+## kstuff-ng-p2k v1.06.3 (primary, FW 1.00–14.42)
+
+- `artifacts/kstuff/kstuff-ng-p2k-1.06.3.elf` — 2,252,104 bytes, SHA-256
+  `1d159290460f1701d7f35a5871ed5e28db05f7d7f0705471a773aa7a2da05a3d`
+- Upstream [`Pharaoh2k/kstuff-ng-p2k`](https://github.com/Pharaoh2k/kstuff-ng-p2k)
+  tag `v1.06.3`. Pharaoh2k's unified single-ELF fork supporting FW 1.00–14.42.
+- Changes from v1.06.2: faster FPKG initialization (8.4s → 4.2s), CPU affinity
+  fix, stability hardening.
+- GPL-3.0; authors: EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko.
+- `host.py` auto-sends this ELF raw over TCP `9021` before loading nexHEN.
+- Verified on retail 14.10 (2026-12-30).
+
+## kstuff-ng payload — P3 (historical, Kraken original)
 
 - `artifacts/kstuff/kstuff-ng-14.00-notf-fpkgp2-p3.elf` — 2,073,600 bytes
 - SHA-256: `86ef057dfb1bbd787b0c8e8e9d388bb48a9a5ed6f142172c64031a5ba8cdd0d5` (also in `artifacts/kstuff/kstuff-ng-14.00-notf-fpkgp2-p3.elf.sha256`)
@@ -71,34 +83,28 @@ a clear folder to run.
   (`-fuse-ld=lld --image-base=0`, `secflags_compat.c` shim, and the no-TF
   `SYS_mprotect` `vm_map` `max_protection` widening hook).
 - GPL-3.0; see `artifacts/kstuff/LICENSE`, `README.md` and `VERIFICATION.md`.
-- `host.py` auto-sends this P3 ELF raw over TCP `9021` before the AniketosHEN
-  bootstrapper on Load HEN (`--no-kstuff` disables); Tester/server.py and manual
-  flows can still send it after Jailbreak, then load HEN.
+- Retained as a historical reference; superseded by kstuff-ng-p2k above.
 - Verified on retail 14.00 (2026-12-22): RetroArch core loading fixed and
   verified (NES, SNES, GB/GBA, Genesis, Nintendo DS via melonDS DS + DeSmuME,
   N64 all loaded and rendered frames); P3 fake-SELF hooks retained from the
-  previous P3 build (`HomebrewTest2vo3.pkg` reached a running app). **14.10
-  testing is still pending.**
+  previous P3 build (`HomebrewTest2vo3.pkg` reached a running app).
 - Historical P2 artifact retained at `artifacts/kstuff/kstuff-ng-14.10-notf-fpkgp2.elf`
   (2,013,656 bytes, SHA-256 `08a2591cfd2608186508646c9c4d0b3a38d36d8554cb71a3e0887d2cced42e04`,
   unmodified TLG `ceb9959` copy; FPKG install worked but fake-SELF launch did not).
 
-## ShadowMountPlus 1.7beta13 (PS5 14.00 retail fallback)
+## ShadowMountPlus 1.7beta14a (PS5 14.00–14.42)
 
-- `artifacts/shadowmountplus/shadowmountplus.elf` — 3,610,368 bytes, SHA-256
-  `c86272e42c3a8f1e4f2017bd17fea3b6dc7c446e856afb3a4e4a76d31924f9cd`
+- `artifacts/shadowmountplus/shadowmountplus.elf` — 3,667,760 bytes, SHA-256
+  `5972bb863c056cbc8f01631386c091057dfdf00f0fdef2f18d8953672cec5808`
 - Upstream [`drakmor/ShadowMountPlus`](https://github.com/drakmor/ShadowMountPlus)
-  tag `1.7beta13` (commit `0de93f6727653a5e4f5946d3dd4777348e8b229e`, including
-  retail 14.00–14.42 ShellCore offsets commit `575794f`), plus local
-  `shadowmountplus-14.00-retail-fallback.patch`: on retail 14.00 the legacy kit
-  queries report TestKit with no profile, so the patch falls back to the matching
-  retail offset profile.
-- Depends on the AniketosHEN 2.1 `/system_tmp` space fix so
-  `/system_tmp/shadowmount.sock` can bind.
-- Verified on retail 14.00 cold boot: SMP autostart, hooks installed
-  (`launch=1 sandbox=1 install=1`), on-demand RetroArch launch/close/relaunch,
-  Orbit Store image `PPSA99177.ffpkg` launch/unmount, folder-game lifecycle and
-  global fakelib mounting. `mount-retro.elf` is only a fallback.
+  tag `1.7beta14a` (released 2026-12-23). This version includes native retail
+  14.00–14.42 support, so the local retail-kit fallback patch is no longer needed.
+- Changes from 1.7beta13: alphabetical library sorting, Install All PKGs
+  (local/USB/SMB with automatic base → update → DLC ordering), direct local
+  patch installation, Testkit/Devkit detection improvements, 14.10 TestKit
+  ShellCore offsets.
+- Verified on retail 14.10: SMP autostart, hooks installed, on-demand app
+  mounting and registration.
 - Details: `artifacts/shadowmountplus/README.md`.
 
 ## Orbit Store 1.9.7 (PS5 14.00 service patch + app image)

@@ -394,6 +394,8 @@ APPS = [
      "url": "https://github.com/pegasus-ps5/pegasus-dl/releases/download/native-v2.0.11/PPSA99998.ffpfsc"},
 {"key": "ps5save", "group": "Tools", "name": "PS5Save", "desc": "USB save backup payload — plug in USB first (v4)",
      "elf": "payloads/ps5save-v4.elf", "manual": True},
+    {"key": "psbox", "group": "Tools", "name": "PSBox Cloud Gaming", "desc": "Xbox Cloud Gaming, Remote Play and GeForce NOW (v2.0.1)",
+     "title": "PPSA99810"},
     {"key": "ps5lm", "group": "Tools", "name": "PS5LM Plus", "desc": "Run AI models on the console (v0.8.3)",
      "title": "PPSA99581"},
     {"key": "prism5", "group": "Tools", "name": "Prism5",

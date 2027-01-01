@@ -835,6 +835,10 @@ def start_dns(ip, port):
         f.write("A .*update.playstation.net none\n")
         f.write("A fup.scea.com none\n")
         f.write("A fup2.scea.com none\n")
+        # Block game/app update downloads so installed games don't auto-update
+        f.write("A gs-sec.ww.np.dl.playstation.net none\n")
+        f.write("A gs2.ww.prod.dl.playstation.net none\n")
+        f.write("A gs2-sec.ww.prod.dl.playstation.net none\n")
         # Block PS5 telemetry endpoints (not covered by AdGuard's telemetry.playstation.net rule)
         f.write("A telemetry-console.api.playstation.com none\n")
         f.write("A feature.api.playstation.com none\n")

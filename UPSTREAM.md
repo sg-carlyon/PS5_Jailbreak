@@ -153,22 +153,16 @@ a clear folder to run.
 - See `artifacts/retroarch/README.md` for installation, provenance, licences
   and credits (Mihawk / PS5_RetroArch, RetroArch/libretro and core authors).
 
-## PS5 Payload Manager v0.6.6 (optional)
+## PS5 Payload Manager v0.6.7 (optional)
 
-- Unmodified upstream release ELF: `artifacts/payload-manager/pldmgr_v0.6.6.elf`
+- Unmodified upstream release ELF: `artifacts/payload-manager/pldmgr_v0.6.7.elf`
   — `2,845,144` bytes, SHA-256
-  `43817f3d8bc7ab7fde0d38b042b16bd5593999ffca00cbcceef0d9efde087e43`.
+  `08a7d721f2f266f292cbb13d64d6b1e21f671b75e8d7c87b2cb098e9ccb844fb`.
 - Upstream [`itsPLK/ps5-payload-manager`](https://github.com/itsPLK/ps5-payload-manager)
-  tag `v0.6.6` (commit `f4f014e8a6b7cd33cdf552e38c4e236ebde27a3d`), GPL-3.0;
-  no firmware-offset/source patch was required for 14.00.
-- Verified on retail 14.00 standalone via TCP `9021` (probe-only `elfldr`, no
-  HEN): web UI/API on TCP `8084`, `/version` `0.6.6`, Home launcher `PLDM00001`
-  installed, live official `ps5-payloads-mirror` catalog fetched; console
-  stayed alive and `9021` stayed open. Also verified coexisting with live
-  AniketosHEN 2.1 and installing/launching `ftpsrv` from the official
-  repository (`repo/ftpsrv@e8cce5d1`, TCP `2121`). 14.10 and HEN-autoload
-  entry remain untested. Details: `artifacts/payload-manager/README.md` and
-  `VERIFICATION.md`.
+  tag `v0.6.7`, GPL-3.0. Rebuilt with latest SDK for FW 14.42 support;
+  updates can now be installed from within the app.
+- Previous version v0.6.6 verified on retail 14.00 standalone via TCP `9021`.
+  Details: `artifacts/payload-manager/README.md` and `VERIFICATION.md`.
 
 ## ProsperoStore v1.000.123 (PS5 14.00 port)
 

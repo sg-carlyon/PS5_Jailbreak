@@ -40,7 +40,7 @@ PAYLOAD_DELAY = 5  # seconds between payloads
 INSTALLER_DELAY = 8  # lets the loader settle after an installer starts
 
 AUTODEPLOY_PAYLOADS = [
-    ("Payload Manager", "payload-manager/pldmgr_v0.6.6.elf"),
+    ("Payload Manager", "payload-manager/pldmgr_v0.6.7.elf"),
     ("ShadowMountPlus", "shadowmountplus/shadowmountplus.elf"),
 ]
 
@@ -677,9 +677,11 @@ def ps5_app_state():
             continue
         if app.get("file"):
             state[app["key"]] = app["file"].rsplit("/", 1)[1] in homebrew
-        else:
+        elif app.get("title"):
             state[app["key"]] = app["title"] in homebrew and any(
                 f["name"] == "eboot.bin" for f in ftp_list_dir("/data/homebrew/" + app["title"]))
+        else:
+            state[app["key"]] = True
     return state
 
 
@@ -785,7 +787,9 @@ def install_missing(status):
     if not port_open(PS5_IP, NEXHEN_PORT, 2):
         failed += run_deploy_script({"allowlist"})  # only AniketosHEN uses the allowlist
     for app in APPS:
-        if app.get("manual") or installed[app["key"]]:
+        if app.get("manual") or installed.get(app["key"], True):
+            continue
+        if not any(app.get(k) for k in ("step", "elf", "nas", "url", "file", "shell_deploy")):
             continue
         try:
             install_app(app, status)

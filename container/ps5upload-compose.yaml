@@ -1,0 +1,34 @@
+# ps5upload engine + web UI — runs alongside ps5-host and ps5-dashboard
+# in the Proxmox LXC container (CTID 200, 192.168.0.61).
+#
+# Start:  docker compose -f /opt/ps5-kraken/container/ps5upload-compose.yaml up -d
+# Stop:   docker compose -f /opt/ps5-kraken/container/ps5upload-compose.yaml down
+# Logs:   docker logs -f ps5upload
+#
+# Web UI: http://192.168.0.61:19113
+# HTTPS:  https://192.168.0.61:19114
+
+services:
+  ps5upload:
+    image: ghcr.io/phantomptr/ps5upload-engine-webui:latest
+    container_name: ps5upload
+    restart: unless-stopped
+    network_mode: host
+
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+    environment:
+      PS5_ADDR: "${PS5_IP:-192.168.0.173}"
+      PS5UPLOAD_ALLOW_IP: "192.168.0.0/24,10.66.66.0/24"
+      PS5UPLOAD_BROWSE_ROOTS: "/pkgs,/data"
+
+    volumes:
+      - ps5upload-data:/data
+      - ${PKG_DIR:-/opt/ps5-kraken/uploads}:/pkgs:ro
+
+volumes:
+  ps5upload-data:

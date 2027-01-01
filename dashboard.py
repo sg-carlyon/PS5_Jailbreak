@@ -22,6 +22,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+try:
+    import ps5upload_api
+except ImportError:
+    ps5upload_api = None
+
 LISTEN_PORT = 8080
 PS5_IP = os.environ.get("PS5_IP", "192.168.0.173")
 ARTIFACTS = Path("/opt/ps5-kraken/artifacts")
@@ -136,6 +141,12 @@ def deploy_all():
         if i < len(AUTODEPLOY_PAYLOADS) - 1:
             log(f"Waiting {PAYLOAD_DELAY}s before next payload...")
             time.sleep(PAYLOAD_DELAY)
+
+    if ps5upload_api and ps5upload_api.available():
+        log("Sending ps5upload helper...")
+        time.sleep(PAYLOAD_DELAY)
+        ps5upload_api.send_helper(PS5_IP)
+        log("ps5upload helper sent")
 
     FLAG_FILE.touch()
     log("=== All payloads deployed ===")
@@ -1021,6 +1032,19 @@ pre { background: #04060a; border-radius: 8px; padding: 10px; margin-top: 6px; f
   <div class="job" id="fw-job" role="status"></div>
 </details>
 
+<details class="card" id="ps5upload-section">
+  <summary>PS5 Manager (ps5upload)</summary>
+  <div id="ps5u-status" style="margin:10px 0"></div>
+  <div class="btns" style="margin:8px 0">
+    <button onclick="ps5uAction('helper')">Send Helper</button>
+    <button onclick="ps5uAction('wake')">Wake PS5</button>
+    <button onclick="ps5uAction('standby')">Standby</button>
+    <button onclick="ps5uAction('reboot')">Reboot PS5</button>
+  </div>
+  <div id="ps5u-queue" style="margin:8px 0"></div>
+  <div id="ps5u-storage" style="margin:8px 0"></div>
+</details>
+
 <details class="card" id="advanced">
   <summary>Advanced: payloads and logs</summary>
   <h3>Jailbreak log</h3><pre id="log-host"></pre>
@@ -1265,9 +1289,46 @@ async function init() {
     if (confirm('Send ' + p.name + ' to the PS5?')) post('/api/send', {path: p.path}).then(ok => ok && toast('Sent ' + p.name));
   }, 'quiet'))));
 }
+async function ps5uRefresh() {
+  try {
+    const r = await get('/api/ps5upload/status');
+    const s = $('ps5u-status');
+    if (!r || !r.available) {
+      s.innerHTML = '<span class="dim">ps5upload engine not running</span>';
+      $('ps5upload-section').style.opacity = '0.5';
+      return;
+    }
+    $('ps5upload-section').style.opacity = '1';
+    let html = '<span class="ok">Engine v' + r.version + '</span>';
+    if (r.ps5 && r.ps5.status) html += ' &mdash; PS5: ' + r.ps5.status;
+    s.innerHTML = html;
+    const q = $('ps5u-queue');
+    if (r.queue && r.queue.length) {
+      q.innerHTML = '<b>Queue:</b> ' + r.queue.map(i => i.name || i.kind || 'item').join(', ');
+    } else {
+      q.innerHTML = '<span class="dim">No pending transfers</span>';
+    }
+  } catch (e) {}
+}
+async function ps5uAction(action) {
+  if (action === 'helper') {
+    if (!confirm('Send ps5upload helper to PS5?')) return;
+    const r = await post('/api/ps5upload/helper');
+    toast(r ? 'Helper sent' : 'Failed to send helper');
+  } else if (action === 'wake') {
+    await post('/api/ps5upload/power', {action: 'wake'});
+    toast('Wake signal sent');
+  } else {
+    if (!confirm(action.charAt(0).toUpperCase() + action.slice(1) + ' the PS5?')) return;
+    const r = await post('/api/ps5upload/power', {action});
+    toast(r ? action + ' sent' : 'Failed');
+  }
+}
 init();
 setInterval(refresh, 3000);
 setInterval(refreshLogs, 3000);
+setInterval(ps5uRefresh, 5000);
+ps5uRefresh();
 </script>
 </body>
 </html>"""
@@ -1338,6 +1399,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "app_job": deploy_app_status,
                 "xfer_job": xfer_status,
                 "fw_job": fw_upload_status,
+                "ps5upload": ps5upload_api.available() if ps5upload_api else False,
             })
         elif path == "/api/payloads":
             self.respond_json(list_payloads())
@@ -1367,6 +1429,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.respond_json(nas_list_dir(query.get("path", [""])[0]))
         elif path == "/api/sync/status":
             self.respond_json(sync_status)
+        elif path == "/api/ps5upload/status":
+            if ps5upload_api and ps5upload_api.available():
+                self.respond_json({"available": True, "version": ps5upload_api.version(),
+                                   "ps5": ps5upload_api.ps5_status(PS5_IP),
+                                   "queue": ps5upload_api.queue_status()})
+            else:
+                self.respond_json({"available": False})
+        elif path == "/api/ps5upload/games":
+            self.respond_json({"games": ps5upload_api.games_library() if ps5upload_api else []})
+        elif path == "/api/ps5upload/volumes":
+            self.respond_json((ps5upload_api.volumes(PS5_IP) if ps5upload_api else None) or {"error": "unavailable"})
+        elif path == "/api/ps5upload/saves":
+            self.respond_json((ps5upload_api.save_backup(PS5_IP) if ps5upload_api else None) or {"error": "unavailable"})
         elif path.startswith("/apps/"):
             self.serve_app_file(path[6:])
         else:
@@ -1421,6 +1496,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ok = start_app_job(bios["name"], lambda st: bios_to_ps5(bios, st))
             else:
                 error = "unknown app"
+        elif self.path.startswith("/api/ps5upload/") and not ps5upload_api:
+            ok, error = False, "ps5upload module not available"
+        elif self.path == "/api/ps5upload/install":
+            path = body.get("path", "")
+            r = ps5upload_api.install_pkg(path, PS5_IP) if path else None
+            ok, error = (True, "") if r else (False, "ps5upload unavailable or bad path")
+        elif self.path == "/api/ps5upload/transfer":
+            src, dest = body.get("src", ""), body.get("dest", "")
+            r = ps5upload_api.queue_transfer(src, dest, PS5_IP) if src and dest else None
+            ok, error = (True, "") if r else (False, "ps5upload unavailable or missing src/dest")
+        elif self.path == "/api/ps5upload/power":
+            action = body.get("action", "")
+            if action == "wake":
+                r = ps5upload_api.wake(PS5_IP)
+            elif action in ("standby", "reboot", "shutdown"):
+                r = ps5upload_api.power_control(action, PS5_IP)
+            else:
+                r = None
+            ok, error = (True, "") if r else (False, "ps5upload unavailable or invalid action")
+        elif self.path == "/api/ps5upload/helper":
+            r = ps5upload_api.send_helper(PS5_IP)
+            ok, error = (True, "") if r else (False, "ps5upload unavailable")
         else:
             self.send_error(404)
             return

@@ -58,17 +58,17 @@ a clear folder to run.
   watchdog (~15 s). 14.10 remains untested. Details:
   `artifacts/aniketoshen-1400/README.md`.
 
-## kstuff-ng-p2k v1.06.3 (primary, FW 1.00–14.42)
+## kstuff-ng-p2k v1.06.4 (primary, FW 1.00–14.42)
 
-- `artifacts/kstuff/kstuff-ng-p2k-1.06.3.elf` — 2,252,104 bytes, SHA-256
-  `1d159290460f1701d7f35a5871ed5e28db05f7d7f0705471a773aa7a2da05a3d`
+- `artifacts/kstuff/kstuff-ng-p2k-1.06.4.elf` — 2,252,336 bytes, SHA-256
+  `641ddeeef7ba2db8627874e73d2392121690eeed76d84ee203a7d26092cd6838`
 - Upstream [`Pharaoh2k/kstuff-ng-p2k`](https://github.com/Pharaoh2k/kstuff-ng-p2k)
-  tag `v1.06.3`. Pharaoh2k's unified single-ELF fork supporting FW 1.00–14.42.
-- Changes from v1.06.2: faster FPKG initialization (8.4s → 4.2s), CPU affinity
-  fix, stability hardening.
+  tag `v1.06-p2k.4`. Pharaoh2k's unified single-ELF fork supporting FW 1.00–14.42.
+- Changes from v1.06.3: DLC license repair on background thread, encrypted FPKG
+  key hook fix, ~2x faster FPKG boot on 11.60-13.60, shutdown/rest mode handling,
+  kernel stability hardening.
 - GPL-3.0; authors: EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko.
 - `host.py` auto-sends this ELF raw over TCP `9021` before loading nexHEN.
-- Verified on retail 14.10 (2026-12-30).
 
 ## kstuff-ng payload — P3 (historical, Kraken original)
 

@@ -27,7 +27,7 @@ DNS_CONF = os.path.join(tempfile.gettempdir(), "galberik_dns.conf")
 DNS_SCRIPT = os.path.join(ROOT, "scripts", "fakedns.py")
 AUTO_HEN_DEFAULT = os.path.join(ROOT, "artifacts", "nexhen", "nexHEN-PS5.elf")
 AUTO_KSTUFF_DEFAULT = os.path.join(
-    ROOT, "artifacts", "kstuff", "kstuff-ng-p2k-1.06.3.elf"
+    ROOT, "artifacts", "kstuff", "kstuff-ng-p2k-1.06.4.elf"
 )
 PS5_IP = os.environ.get("PS5_IP", "")
 AUTO_KSTUFF_CLI = AUTO_KSTUFF_DEFAULT

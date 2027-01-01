@@ -18,13 +18,13 @@ and sends nothing, so two servers never fight over the port.
 Then, in order, each step independent and idempotent:
   1. Playden 0.14.0         -> /data/homebrew/FAKE77031 (native 14.00-14.42,
                                replaces the old 0.13.0 + ng643 lapyfix approach)
-  2. Porpoise 5.1           -> /data/homebrew/PPSA99764 (GameCube/Wii)
+  2. Porpoise 5.5           -> /data/homebrew/PPSA99764 (GameCube/Wii)
   3. PS2 (PS5SX2)           -> sends bundled self-updating installer to elfldr
                                (installs PPSA99203 itself)
   4. ShadowMountPlus        -> sends SMP 1.7beta13b ELF to elfldr (auto-mounter,
                                required by RecompStore 4.x)
   5. ProsperoStore v124     -> /data/homebrew/PPSA99000 (always re-deployed)
-  6. RecompStore v4.0.2     -> sends RecompStore-Installer.elf to elfldr
+  6. RecompStore v4.0.3     -> sends RecompStore-Installer.elf to elfldr
                                (self-installs PPSA92000; needed for 14.xx fix)
   7. AIO-Activator v2.3.0   -> sends ELF to elfldr (offline account activation +
                                NP fake PSN signin, 14.00-14.42)
@@ -102,9 +102,9 @@ PINNED = {
         "title":  "FAKE77031",
     },
     "porpoise": {
-        "url":    "https://github.com/elripalda/Porpoise/releases/download/v5.1/Porpoise-5.1.zip",
-        "sha256": "ecf63bc341286e43438ff0e2bd18fa12548da15b1c6959f0cd4dd734d8c0895f",
-        "size":   28678981,
+        "url":    "https://github.com/elripalda/Porpoise/releases/download/v5.5/Porpoise-5.5.zip",
+        "sha256": "ba99c6efeb410862c98984754df67a21326637354476d418dff96a72d5cf9a0b",
+        "size":   30222060,
         "title":  "PPSA99764",
     },
     "prosperostore": {
@@ -124,10 +124,10 @@ SMP = {
 }
 
 RECOMP_INSTALLER = {
-    "url":    "https://github.com/elripalda/RecompStore/releases/download/v4.0.2/RecompStore-Installer.elf",
-    "sha256": "51e4b18cd0f1de0cb9466484c1254b73b4070dca1866a7e36338632ddf006756",
-    "size":   26304152,
-    "cache":  os.path.join(ARTIFACTS_DIR, "recompstore", "RecompStore-Installer-v4.0.2.elf"),
+    "url":    "https://github.com/elripalda/RecompStore/releases/download/v4.0.3/RecompStore-Installer.elf",
+    "sha256": "4180618c2e6e360cb20d09be7902ef5c01cf4690e1ec0ea3e56b27bbd9cee230",
+    "size":   26320536,
+    "cache":  os.path.join(ARTIFACTS_DIR, "recompstore", "RecompStore-Installer-v4.0.3.elf"),
 }
 
 AIO_ACTIVATOR = {
@@ -568,12 +568,12 @@ def deploy_homebrew_folder(key):
 
 def step_porpoise():
     if "porpoise" in SKIP:
-        return skip("Porpoise 5.1")
+        return skip("Porpoise 5.5")
     try:
         n, remote = deploy_homebrew_folder("porpoise")
-        ok("Porpoise 5.1", "%d files -> %s (0777). 14.10 unverified upstream." % (n, remote))
+        ok("Porpoise 5.5", "%d files -> %s (0777). 14.10 unverified upstream." % (n, remote))
     except Exception as e:
-        fail("Porpoise 5.1", str(e))
+        fail("Porpoise 5.5", str(e))
 
 
 def step_ps5lm():
@@ -619,18 +619,18 @@ def step_smp():
 
 
 def step_recomp():
-    """Send RecompStore v4.0.2 installer ELF to elfldr.
+    """Send RecompStore v4.0.3 installer ELF to elfldr.
     On 14.xx the old zip-deployed copy can't self-update, so the new installer
     replaces it in-place and self-installs PPSA92000."""
     if "recomp" in SKIP:
-        return skip("RecompStore v4.0.2")
+        return skip("RecompStore v4.0.3")
     try:
-        send_elf_checked(RECOMP_INSTALLER, "RecompStore-Installer v4.0.2")
-        ok("RecompStore v4.0.2",
+        send_elf_checked(RECOMP_INSTALLER, "RecompStore-Installer v4.0.3")
+        ok("RecompStore v4.0.3",
            "installer sent to elfldr; it self-installs PPSA92000. "
            "14.xx fix included. Needs SMP running.")
     except Exception as e:
-        fail("RecompStore v4.0.2", str(e))
+        fail("RecompStore v4.0.3", str(e))
 
 
 def step_activator():

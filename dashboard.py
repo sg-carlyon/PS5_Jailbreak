@@ -418,6 +418,11 @@ APPS = [
     {"key": "prism5", "group": "Tools", "name": "Prism5",
      "desc": "Upscaling and frame generation. Can crash apps; stays on until you reboot",
      "elf": "prism5/prism5-8368aac.elf", "manual": True},
+    {"key": "ps5cleanup", "group": "Tools", "name": "PS5 Cleanup", "desc": "Clean jailbreak leftovers, backup and restore saves/trophies (v2.0)",
+     "elf": "ps5-cleanup/ps5cleanup_v2.0.elf", "manual": True},
+    {"key": "elnino", "group": "Tools", "name": "ElNino Autoloader",
+     "desc": "Homescreen jailbreak tile — install once, then reboot. Loads kstuff+nexHEN (v1.0.8)",
+     "elf": "elnino-autoloader/eymenhuda-elninoautoloader-v1.0.8.elf", "manual": True},
     {"key": "activator", "group": "Tools", "name": "AIO-Activator",
      "desc": "Offline account activation. Run once, then reboot", "step": "activator", "manual": True},
 ]

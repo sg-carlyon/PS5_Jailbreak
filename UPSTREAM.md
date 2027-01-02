@@ -59,15 +59,17 @@ a clear folder to run.
   watchdog (~15 s). 14.10 remains untested. Details:
   `artifacts/aniketoshen-1400/README.md`.
 
-## kstuff-ng-p2k v1.06.4 (primary, FW 1.00–14.42)
+## kstuff-ng-p2k v1.06.5 (primary, FW 1.00–14.42)
 
-- `artifacts/kstuff/kstuff-ng-p2k-1.06.4.elf` — 2,252,336 bytes, SHA-256
-  `641ddeeef7ba2db8627874e73d2392121690eeed76d84ee203a7d26092cd6838`
+- `artifacts/kstuff/kstuff-ng-p2k-1.06.5.elf` — 2,252,336 bytes, SHA-256
+  `525a4442100db8cf5ff9b1b32470554d205b5510a7243d945cffb85f3282281b`
 - Upstream [`Pharaoh2k/kstuff-ng-p2k`](https://github.com/Pharaoh2k/kstuff-ng-p2k)
-  tag `v1.06-p2k.4`. Pharaoh2k's unified single-ELF fork supporting FW 1.00–14.42.
-- Changes from v1.06.3: DLC license repair on background thread, encrypted FPKG
-  key hook fix, ~2x faster FPKG boot on 11.60-13.60, shutdown/rest mode handling,
-  kernel stability hardening.
+  tag `v1.06-p2k.5`. Pharaoh2k's unified single-ELF fork supporting FW 1.00–14.42.
+- Changes from v1.06.4: fix SIGSEGV crashes on games with entitlement-only
+  encrypted DLCs (Silent Hill f, Silent Hill Townfall, LEGO Batman), UELF
+  encrypted-FPKG & Rest Mode resume hardening (prevents distrusted key table
+  re-enable after wake, retires quiesced keyed slots on unmount), eliminates
+  false-positive dead-fake-key alerts on stock SBL handles.
 - GPL-3.0; authors: EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko.
 - `host.py` auto-sends this ELF raw over TCP `9021` before loading nexHEN.
 

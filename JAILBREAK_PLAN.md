@@ -11,8 +11,8 @@ This is the current operating plan for the PS5 on firmware 14.10. It is intentio
 - SSD: 872.7 GB total (~80 GB free)
 - Jailbreak path: Inkjet web launcher via Proxmox host (User's Guide)
 - HEN: nexHEN v1.50b240 (TCP 9028)
-- kstuff: kstuff-ng-p2k v1.06.4 (Pharaoh2k unified ELF, FW 1.00-14.42)
-- kstuff SHA-256: `641ddeeef7ba2db8627874e73d2392121690eeed76d84ee203a7d26092cd6838`
+- kstuff: kstuff-ng-p2k v1.06.5 (Pharaoh2k unified ELF, FW 1.00-14.42)
+- kstuff SHA-256: `525a4442100db8cf5ff9b1b32470554d205b5510a7243d945cffb85f3282281b`
 - Mount manager: ShadowMountPlus 1.7beta14a (API port 10101)
 - PS5 Shell: shsrv.elf on port 2323
 - FTP: port 2121
@@ -31,7 +31,7 @@ This is the current operating plan for the PS5 on firmware 14.10. It is intentio
 2. On the PS5, open **Settings -> Guide & Tips, Health & Safety, and Other Information -> User's Guide**.
 3. Accept the self-signed certificate prompt if it appears.
 4. Press **Jailbreak** and wait for the exploit to complete (~20-60 s).
-5. Press **Load HEN** — host.py sends kstuff-ng-p2k v1.06.4 to TCP 9021, then loads nexHEN.
+5. Press **Load HEN** — host.py sends kstuff-ng-p2k v1.06.5 to TCP 9021, then loads nexHEN.
 6. Wait for nexHEN to initialize on port 9028.
 7. Open the dashboard at http://<CONTAINER-IP>:8080 to verify status and deploy apps.
 

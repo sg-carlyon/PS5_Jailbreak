@@ -400,6 +400,8 @@ APPS = [
     {"key": "blackbox", "group": "Stores", "name": "BlackBox", "desc": "Store with phone panel (v2.3.1)",
      "file": "/data/homebrew/BlackBox-2.3.1.exfat",
      "url": "https://github.com/D3ATHLY/blackbox/releases/download/2.3.1/BlackBox-2.3.1.exfat"},
+    {"key": "actionstore", "group": "Stores", "name": "ActionSTORE Unified", "desc": "PS1, PS2, PS3 and Switch game browser (v1.0.70)",
+     "title": "PPSA99425", "shell_deploy": "PPSA99425"},
     {"key": "pegasus", "group": "Stores", "name": "Pegasus DL+", "desc": "Download manager, file browser and phone/PC remote (v2.0.13)",
      "file": "/data/homebrew/PPSA99998.ffpfsc",
      "url": "https://github.com/pegasus-ps5/pegasus-dl/releases/download/native-v2.0.13/PPSA99998.ffpfsc"},

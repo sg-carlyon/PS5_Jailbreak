@@ -8,7 +8,7 @@
   "conceptId": "99425",
   "contentBadgeType": 1,
   "contentId": "UP9000-PPSA99425_00-ACTIONSTORE00001",
-  "contentVersion": "01.000.066",
+  "contentVersion": "01.000.070",
   "downloadDataSize": 256,
   "gameIntent": { "permittedIntents": [ { "intentType": "launchActivity" } ] },
   "localizedParameters": { "defaultLanguage": "en-US", "en-US": { "titleName": "ActionSTORE" } },

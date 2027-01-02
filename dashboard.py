@@ -383,7 +383,7 @@ NAS_PS5_MAP = {
 APPS = [
     {"key": "ps5sx2", "group": "Emulators", "name": "PS5SX2", "desc": "PlayStation 2",
      "title": "PPSA99203", "step": "ps2"},
-    {"key": "ps5sx3", "group": "Emulators", "name": "PS5SX3", "desc": "PlayStation 3 (also needs PS3 firmware, below)",
+    {"key": "ps5sx3", "group": "Emulators", "name": "PS5SX3", "desc": "PlayStation 3 v1.10 (also needs PS3 firmware, below)",
      "title": "PPSA99303", "elf": "ps5sx3/PS5SX3-Installer.elf"},
     {"key": "porpoise", "group": "Emulators", "name": "Porpoise", "desc": "GameCube and Wii",
      "title": "PPSA99764", "step": "porpoise"},

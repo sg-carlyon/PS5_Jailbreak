@@ -417,7 +417,7 @@ APPS = [
      "elf": "patchdl/patchdl_0.3.22.elf"},
     {"key": "prism5", "group": "Tools", "name": "Prism5",
      "desc": "Upscaling and frame generation. Can crash apps; stays on until you reboot",
-     "elf": "prism5/prism5-a7c0ed9.elf", "manual": True},
+     "elf": "prism5/prism5-8368aac.elf", "manual": True},
     {"key": "activator", "group": "Tools", "name": "AIO-Activator",
      "desc": "Offline account activation. Run once, then reboot", "step": "activator", "manual": True},
 ]

@@ -42,7 +42,6 @@ INSTALLER_DELAY = 8  # lets the loader settle after an installer starts
 AUTODEPLOY_PAYLOADS = [
     ("Payload Manager", "payload-manager/pldmgr_v0.6.7.elf"),
     ("ShadowMountPlus", "shadowmountplus/shadowmountplus.elf"),
-    ("FGNG", "fgng/ps5-fg-ng-1.0.1.elf"),
 ]
 
 DEPLOY_APPS_SCRIPT = Path("/opt/ps5-deploy/deploy-all.py")

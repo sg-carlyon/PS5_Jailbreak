@@ -27,7 +27,8 @@ a clear folder to run.
 - `artifacts/shadowmountplus/**` (ShadowMountPlus 1.7beta14a, upstream unmodified, patch retained for reference)
 - `artifacts/orbit-store/**` (Orbit Store 1.9.7 14.00 service patch scripts/stubs, app image checksum, global fakelib copies and checksums; `orbit-store.elf` and `PPSA99177.ffpkg` are release assets)
 - `artifacts/retroarch/**` (optional RetroArch v4.7.0-beta-4 14.00 folder build notes, libc hash fix, `mount-retro.elf` and checksums; full ZIP is a v1.1.0 release asset)
-- `artifacts/payload-manager/**` (optional unmodified upstream PS5 Payload Manager v0.6.6 ELF, GPL-3.0 licence, checksum and 14.00 verification notes)
+- `artifacts/payload-manager/**` (optional unmodified upstream PS5 Payload Manager v0.6.7 ELF, GPL-3.0 licence, checksum and 14.00 verification notes)
+- `artifacts/nexhen/**` (nexHEN v1.50 PS5 ELF and bundled kstuff-14xx.elf; GPL-3.0)
 - `artifacts/prospero-store/**` (optional ProsperoStore v1.000.123 14.00 port notes, libc fix checksum and HEN allowlist/verification; patched ZIP is a v1.1.0 release asset)
 - `artifacts/recomp-store/**` (optional RecompStore v4.0.0 14.00 port notes, rebuilt payloads and checksums; patched ZIP and full installer are v1.1.0 release assets)
 
@@ -69,6 +70,27 @@ a clear folder to run.
   kernel stability hardening.
 - GPL-3.0; authors: EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko.
 - `host.py` auto-sends this ELF raw over TCP `9021` before loading nexHEN.
+
+## nexHEN v1.50 (PS4 4.74–14.04 / PS5 any with kernel exploit)
+
+- `artifacts/nexhen/nexHEN-PS5.elf` — 2,338,304 bytes, SHA-256
+  `90696a2dbda2ba57f0bdc970d88da053cec2b0da5e3f30972ebf9c6ad87caf04`.
+- Bundled `artifacts/nexhen/kstuff-14xx.elf` — 2,173,752 bytes (nexHEN's own
+  kstuff fork for 14.xx; overridden at runtime by kstuff-ng-p2k sent first via
+  TCP 9021).
+- Upstream [`ItsJokerZz/nexHEN`](https://github.com/ItsJokerZz/nexHEN) tag
+  `v1.50` (released 2026-12-25), GPL-3.0.
+- All-in-one HEN: fake PKG support (via kstuff), FTP server, ELF loader,
+  package installer, plugin system, cheats & patches (GoldHEN XML +
+  PS-Game-Patch JSON/YML), game rename, play time tracking, folders, console
+  info overlay, auto-update (NIGHTLY/RELEASE channels).
+- PS5-specific v1.50 features: Hide PSN Tiles, 120Hz for PS4 games, extra
+  memory for PS4 games, debug notifications, M.2 info in overlay.
+- Bundled services renamed to `*_nxg` (elfldr-nxg, ftpsrv-nxg, klogsrv-nxg,
+  websrv-nxg, shsrv-nxg, gdbsrv-nxg) under `/data/nexHEN/assets/services`.
+- `host.py` sends kstuff-ng-p2k then this ELF to TCP `9021`; nexHEN takes over
+  from there (port 9028 toolbox, FTP 2121).
+- Running on retail 14.10 as the primary HEN.
 
 ## kstuff-ng payload — P3 (historical, Kraken original)
 

@@ -403,8 +403,6 @@ APPS = [
     {"key": "pegasus", "group": "Stores", "name": "Pegasus DL+", "desc": "Download manager, file browser and phone/PC remote (v2.0.13)",
      "file": "/data/homebrew/PPSA99998.ffpfsc",
      "url": "https://github.com/pegasus-ps5/pegasus-dl/releases/download/native-v2.0.13/PPSA99998.ffpfsc"},
-    {"key": "actionstore", "group": "Stores", "name": "ActionSTORE Unified", "desc": "PS1/PS2/PS3/Switch game store (v1.0.66)",
-     "title": "PPSA99425", "shell_deploy": "PPSA99425"},
 {"key": "ps5save", "group": "Tools", "name": "PS5Save", "desc": "USB save backup payload — plug in USB first (v4)",
      "elf": "payloads/ps5save-v4.elf", "manual": True},
     {"key": "psbox", "group": "Tools", "name": "PSBox Cloud Gaming", "desc": "Xbox Cloud Gaming, Remote Play and GeForce NOW (v2.0.1)",

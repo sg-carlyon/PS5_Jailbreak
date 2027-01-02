@@ -90,7 +90,7 @@ def hen_up(timeout=1.0):
 
 
 def ps5_status():
-    ports = {"loader": 9021, "nexhen": NEXHEN_PORT, "aniketos": 5055, "ftp": FTP_PORT, "prism5": 8787}
+    ports = {"loader": 9021, "nexhen": NEXHEN_PORT, "aniketos": 5055, "ftp": FTP_PORT, "fgng": 8111}
     with ThreadPoolExecutor(len(ports)) as pool:
         up = dict(zip(ports, pool.map(lambda p: port_open(PS5_IP, p, 0.5), ports.values())))
     hen = "nexHEN" if up["nexhen"] else "AniketosHEN" if up["aniketos"] else ""
@@ -104,7 +104,7 @@ def ps5_status():
         "state": state,
         "ip": PS5_IP,
         "hen": hen,
-        "services": {"Loader": up["loader"], "HEN": bool(hen), "FTP": up["ftp"], "Prism5": up["prism5"]},
+        "services": {"Loader": up["loader"], "HEN": bool(hen), "FTP": up["ftp"], "FGNG": up["fgng"]},
     }
 
 
@@ -1114,10 +1114,10 @@ function render() {
   $('badge').textContent = {ready: 'Ready', exploited: 'HEN not loaded', offline: 'Not jailbroken'}[st.state];
   $('headline').textContent = ready ? (busy ? 'Working on your PS5' : st.hen + ' is running')
     : st.state === 'exploited' ? 'Almost there: load HEN' : 'The PS5 is off or not jailbroken';
-  const steps = ready ? [] : ["Open User's Guide on the PS5", 'Press Jailbreak and wait', 'Press Load HEN',
+  const steps = ready ? [] : ["Tap the ElNino Autoloader tile on the Home screen (or open User's Guide)", 'Wait for the jailbreak to complete',
     'Go back to the Home screen' + (st.auto ? '. Setup then starts by itself' : ', then press Set up now')];
-  $('next').start = st.state === 'exploited' ? 3 : 1;
-  $('next').replaceChildren(...steps.slice(st.state === 'exploited' ? 2 : 0).map(t => el('li', {textContent: t})));
+  $('next').start = st.state === 'exploited' ? 2 : 1;
+  $('next').replaceChildren(...steps.slice(st.state === 'exploited' ? 1 : 0).map(t => el('li', {textContent: t})));
   $('setup').disabled = !ready || busy;
   $('auto').textContent = 'Auto-setup: ' + (st.auto ? 'on' : 'off');
   $('auto').className = st.auto ? 'on' : '';

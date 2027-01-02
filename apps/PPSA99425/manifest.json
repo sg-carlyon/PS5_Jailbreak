@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "sequence": 11,
+  "builtAt": "2027-01-01T16:23:31.038Z",
+  "files": {
+    "ps1": {
+      "sha256": "2696c1d9bc32f428e9d5bb585395c1f58e2fdca26914fc96ca6b02410e95c71c",
+      "bytes": 5445463,
+      "titles": 6335
+    },
+    "ps2": {
+      "sha256": "d50dfae89566a5ef732a7abc571568d9342d2cfa9d1586e0594f15963743dfb2",
+      "bytes": 4486598,
+      "titles": 6486
+    },
+    "ps3": {
+      "sha256": "e58ee76d63d1ee875654d666d4e646b2f9ee95fce1cb620bf0632c8b86d45741",
+      "bytes": 1971600,
+      "titles": 2212
+    },
+    "switch": {
+      "sha256": "07a4640a64a36e9d2c234f385a858dd629ca370dc634aed38dea9fa1ec8b515a",
+      "bytes": 1977437,
+      "titles": 3455
+    }
+  }
+}
